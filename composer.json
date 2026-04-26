@@ -1,0 +1,29 @@
+{
+    "name": "adis/adis",
+    "description": "Active Directory Information Synchronization System",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": "^8.3",
+        "ext-pdo": "*",
+        "ext-ldap": "*",
+        "laminas/laminas-ldap": "^2.16",
+        "monolog/monolog": "^3.0",
+        "vlucas/phpdotenv": "^5.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "Adis\\": "src/"
+        }
+    },
+    "scripts": {
+        "sync": "php cli/sync.php",
+        "sync:mock": "php cli/sync.php --mock",
+        "sync:consistency": "php cli/sync.php --consistency",
+        "test": "php cli/test_sync.php"
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "sort-packages": true
+    }
+}

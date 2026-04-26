@@ -1,0 +1,309 @@
+# ADIS - Active Directory Information Synchronization System
+
+Active Directory 인사정보 연동 시스템 (ADIS)은 MariaDB의 부서 및 직원 정보를 기준으로 Active Directory를 자동으로 구축하고 동기화하는 시스템입니다.
+
+## 특징
+
+- **DB-First 접근법**: MariaDB를 진실의 원천으로 AD를 동기화
+- **트리 구조 지원**: 부서의 계층 구조를 AD OU로 정확히 반영
+- **Idempotent 동작**: 반복 실행해도 안전
+- **메모리/CPU 최적화**: 청크 크기 동적 조정 및 배치 처리
+- **Mock 지원**: 실제 AD 없이 테스트 가능
+- **정합성 모드**: AD와 DB 비교 및 복구 옵션 제공
+
+## 요구사항
+
+- PHP 8.3+
+- MariaDB 10.0+
+- php-ldap 확장
+- Composer
+
+## 설치
+
+1. **의존성 설치**
+   ```bash
+   composer install
+   ```
+
+2. **환경 설정**
+   ```bash
+   cp .env.example .env
+   # .env 파일을 편집하여 실제 환경에 맞게 설정
+   ```
+
+3. **데이터베이스 스키마 생성**
+   ```sql
+   -- departments 테이블
+   CREATE TABLE departments (
+       id INT PRIMARY KEY,
+       name VARCHAR(255) NOT NULL,
+       parent_id INT NULL,
+       ad_dn VARCHAR(500) NULL,
+       ad_object_guid BINARY(16) NULL,
+       status ENUM('active', 'deleted') DEFAULT 'active',
+       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+       FOREIGN KEY (parent_id) REFERENCES departments(id)
+   );
+
+   -- employees 테이블
+   CREATE TABLE employees (
+       id INT PRIMARY KEY,
+       employee_id VARCHAR(50) UNIQUE NOT NULL,
+       name VARCHAR(255) NOT NULL,
+       email VARCHAR(255) NOT NULL,
+       department_id INT NOT NULL,
+       ad_dn VARCHAR(500) NULL,
+       ad_object_guid BINARY(16) NULL,
+       position VARCHAR(100) NULL,
+       status ENUM('active', 'deleted') DEFAULT 'active',
+       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+       FOREIGN KEY (department_id) REFERENCES departments(id)
+   );
+
+   -- sync_logs 테이블
+   CREATE TABLE sync_logs (
+       id INT PRIMARY KEY AUTO_INCREMENT,
+       sync_type VARCHAR(50) DEFAULT 'full',
+       mode VARCHAR(50) DEFAULT 'normal',
+       total_departments INT DEFAULT 0,
+       total_employees INT DEFAULT 0,
+       created_departments INT DEFAULT 0,
+       updated_departments INT DEFAULT 0,
+       deleted_departments INT DEFAULT 0,
+       created_employees INT DEFAULT 0,
+       updated_employees INT DEFAULT 0,
+       deleted_employees INT DEFAULT 0,
+       moved_to_tmp_departments INT DEFAULT 0,
+       moved_to_tmp_employees INT DEFAULT 0,
+       tmp_cleanup_departments INT DEFAULT 0,
+       tmp_cleanup_employees INT DEFAULT 0,
+       start_time DATETIME NULL,
+       end_time DATETIME NULL,
+       duration_seconds DECIMAL(10,2) DEFAULT 0,
+       memory_peak_mb DECIMAL(10,2) DEFAULT 0,
+       status ENUM('success', 'error') DEFAULT 'success',
+       error_message TEXT NULL,
+       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+   );
+   ```
+
+## 사용법
+
+### 기본 동기화
+```bash
+php cli/sync.php
+```
+
+### 정합성 모드 (AD와 DB 비교)
+```bash
+php cli/sync.php --consistency
+```
+
+### 모의 테스트
+```bash
+php cli/sync.php --mock
+```
+
+### 테스트 데이터로 동기화 테스트
+```bash
+php cli/test_sync.php
+```
+
+### 웹 대시보드
+웹 서버를 통해 `public/index.php`에 접근하여 동기화 상태를 모니터링하고 수동 실행할 수 있습니다.
+
+## 동기화 모드
+
+### 기본 모드 (Normal)
+- AD 조회를 최소화하여 성능 최적화
+- 생성 시에만 objectGUID 조회
+- DB의 active 데이터만 AD에 반영
+
+### 정합성 모드 (Consistency)
+- AD와 DB를 모두 조회하여 비교
+- DB 기준으로 업데이트 (기본 모드와 동일)
+- **AD에만 있는 데이터 보고**: 모니터링 목적으로 AD의 추가 데이터를 표시
+- 웹 대시보드에서 차이점 확인 가능
+
+## 삭제 및 변경 처리 로직
+
+시스템은 DB-First 원칙에 따라 DB의 변경사항만 AD에 반영합니다:
+
+### 부서 삭제 시나리오
+1. **DB에서 부서 삭제** (`status = 'deleted'`): AD에서 해당 OU 삭제 또는 tmp 이동
+2. **하위 부서 유지**: `tmp-departments` OU로 이동 (7일 보관 후 자동 삭제)
+3. **하위 부서 없음**: AD에서 완전 삭제
+
+### 사용자 처리
+- **DB-First 원칙**: DB에 없는 사용자는 AD에서 삭제하지 않음
+- **안전성 보장**: 기존 AD 데이터는 보존됨
+- **역방향 동기화 방지**: AD 변경사항이 DB에 영향을 주지 않음
+
+### 부서명 변경
+- OU의 DN이 변경되므로 AD에서 새로 생성하고 기존 항목을 삭제하거나 tmp로 이동
+- 사용자는 새로운 부서 OU로 이동
+
+## tmp 데이터 관리
+
+- `tmp-departments` OU: 삭제된 부서의 하위 구조 보관
+- `tmp-users` OU: 삭제된 사용자의 임시 보관
+- **보관 기간**: 7일 (설정 가능)
+- **자동 정리**: 동기화 시마다 만료된 tmp 데이터 삭제
+
+## 최적화 기능
+
+### 메모리/CPU 관리
+- **청크 크기 동적 조정**: 50~300건 범위에서 자동 조정
+- **메모리 모니터링**: 피크 사용량 추적
+- **배치 처리**: 대량 데이터 효율적 처리
+
+### LDAP 연결 최적화
+- **연결 재사용**: Sync 동안 한 번만 연결
+- **바인딩 최적화**: 필요한 시점에만 바인딩
+
+### 로깅 및 모니터링
+- **구조화된 로깅**: Monolog 사용
+- **성능 메트릭**: 실행 시간, 메모리 사용량 기록
+- **에러 추적**: 상세한 오류 정보 제공
+
+## 설정
+
+`.env` 파일에서 다음 항목들을 설정할 수 있습니다:
+
+```env
+# Database
+DB_HOST=localhost
+DB_NAME=adis
+DB_USER=adis_user
+DB_PASS=password
+
+# LDAP/AD
+LDAP_HOST=dc01.company.local
+LDAP_BIND_DN=CN=SyncUser,OU=ServiceAccounts,DC=company,DC=local
+LDAP_BIND_PASSWORD=password
+
+# Sync
+SYNC_MODE=normal
+SYNC_CHUNK_SIZE=100
+SYNC_TMP_RETENTION_DAYS=7
+
+# Password Generation
+PASSWORD_PREFIX=Temp@
+PASSWORD_SUFFIX=2024!
+PASSWORD_LENGTH=12
+```
+
+## 아키텍처
+
+```
+adis/
+├── config/           # 설정 파일
+├── src/
+│   ├── Core/         # 핵심 컴포넌트 (DB, Logger, Config)
+│   ├── Adapters/     # LDAP 어댑터 (실제/Mock)
+│   ├── Services/     # 비즈니스 로직
+│   ├── Repositories/ # 데이터 액세스
+│   └── Utils/        # 유틸리티 (GUID, 배치 처리, 모니터링)
+├── public/           # 웹 대시보드
+├── cli/              # 명령행 도구
+└── storage/logs/     # 로그 파일
+```
+
+## 파일 관계도
+
+- `config/config.php`
+  - `.env` / `.env.example` 로드
+  - `Adis\Core\Config` 객체 생성
+  - 공통 설정을 `Database`, `Logger`, `LdapAdapter`, `SyncOrchestrator` 등에 전달
+- `cli/sync.php`
+  - CLI 옵션 파싱 (`--mock`, `--consistency`, `--help`)
+  - `Database`, `Logger`, `MemoryMonitor`, `BatchProcessor`, `Repository`, `LdapAdapter` 인스턴스 구성
+  - `Adis\Services\SyncOrchestrator` 실행
+  - 결과를 콘솔에 출력
+- `cli/test_sync.php`
+  - 테스트용 데이터를 사용해 동기화 시나리오 실행
+  - `mock` 모드 기반 동작 검증
+- `public/index.php`
+  - 웹 대시보드 UI 렌더링
+  - `public/sync.php`로 AJAX 요청을 보내 동기화 트리거
+- `public/sync.php`
+  - 웹에서 호출되는 JSON API 엔드포인트
+  - `SyncOrchestrator`를 생성하고 동기화 실행 결과를 반환
+- `src/Core/Database.php`
+  - PDO 기반 MariaDB 연결 관리
+- `src/Core/Logger.php`
+  - Monolog 설정 및 로그 파일 기록
+- `src/Adapters/LdapAdapterInterface.php`
+  - LDAP 동작 추상화
+- `src/Adapters/LdapAdapter.php`
+  - 실제 AD 연결 및 CRUD 로직 구현
+- `src/Adapters/MockLdapAdapter.php`
+  - AD 없이 테스트 가능한 모의 동작 구현
+- `src/Repositories/DepartmentRepository.php`
+  - `departments` 테이블 CRUD
+  - AD와 동기화할 부서 데이터를 조회/업데이트
+- `src/Repositories/EmployeeRepository.php`
+  - `employees` 테이블 CRUD
+  - 사용자 데이터 조회/동기화
+- `src/Repositories/SyncLogRepository.php`
+  - `sync_logs` 테이블 기록
+  - 동기화 실행 결과 저장
+- `src/Services/SyncOrchestrator.php`
+  - 전체 동기화 흐름 제어
+  - `OuSyncService`, `UserSyncService`, `TmpCleanupService` 조합
+- `src/Services/OuSyncService.php`
+  - 부서 트리 생성/업데이트/삭제 처리
+  - `OuTreeBuilder`, `DepartmentRepository`, `LdapAdapter`와 협업
+- `src/Services/UserSyncService.php`
+  - 사용자 생성/업데이트/삭제 처리
+  - `EmployeeRepository`, `DepartmentRepository`, `LdapAdapter`와 협업
+- `src/Services/TmpCleanupService.php`
+  - `tmp-departments`, `tmp-users` 보관소 생성 및 만료 데이터 정리
+- `src/Services/DeltaDetector.php`
+  - DB와 AD 간 차이점 탐지 (정합성 모드)
+- `src/Services/OuTreeBuilder.php`
+  - 부서 트리를 계층 구조로 구성하고 평탄화
+- `src/Utils/BatchProcessor.php`
+  - 동기화 작업을 청크 단위로 실행
+  - 메모리/CPU 상황에 따라 청크 크기 조정
+- `src/Utils/MemoryMonitor.php`
+  - 메모리 사용량 추적 및 피크 값 계산
+- `src/Utils/GuidHelper.php`
+  - GUID 변환 및 처리 도우미
+
+## 보안 고려사항
+
+- LDAP 바인딩 정보 암호화 저장
+- 데이터베이스 연결 정보 보호
+- 사용자 패스워드 생성 규칙 준수
+- AD 권한 최소화 (읽기/쓰기 권한만 부여)
+
+## 문제해결
+
+### 일반적인 문제
+
+1. **LDAP 연결 실패**
+   - 호스트, 포트, 바인딩 정보 확인
+   - SSL/TLS 설정 검증
+
+2. **메모리 부족**
+   - `SYNC_CHUNK_SIZE` 감소
+   - PHP 메모리 제한 증가
+
+3. **성능 저하**
+   - 청크 크기 조정
+   - 인덱스 최적화
+
+### 로그 확인
+```
+tail -f storage/logs/adis.log
+```
+
+### 디버그 모드
+환경 변수 `LOG_LEVEL=DEBUG`로 상세 로깅 활성화
+
+## 라이선스
+
+MIT License

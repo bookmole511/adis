@@ -1,0 +1,38 @@
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Composer dependencies
+/vendor/
+
+# Runtime logs and generated storage files
+/storage/logs/*.log
+/storage/cache/
+/storage/tmp/
+!/storage/.gitkeep
+!/storage/logs/.gitkeep
+
+# Test and coverage output
+/coverage/
+/.phpunit.cache/
+.phpunit.result.cache
+
+# PHP tooling caches
+/.php-cs-fixer.cache
+/.phpstan.cache/
+/.psalm/cache/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local archives and backups
+*.bak
+*.tmp
+*.old

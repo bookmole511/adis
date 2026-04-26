@@ -1,0 +1,417 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Adis\Services;
+
+use Adis\Adapters\LdapAdapterInterface;
+use Adis\Repositories\EmployeeRepository;
+use Adis\Repositories\DepartmentRepository;
+use Adis\Core\Config;
+use Adis\Core\Logger;
+use Adis\Utils\BatchProcessor;
+use Adis\Utils\MemoryMonitor;
+
+final class UserSyncService
+{
+    public function __construct(
+        private LdapAdapterInterface $ldapAdapter,
+        private EmployeeRepository $employeeRepository,
+        private DepartmentRepository $departmentRepository,
+        private Config $config,
+        private Logger $logger,
+        private BatchProcessor $batchProcessor,
+        private MemoryMonitor $memoryMonitor
+    ) {}
+
+    /**
+     * 사용자 동기화
+     */
+    public function syncUsers(array $dbUsers, array $adUsers): array
+    {
+        $results = [
+            'created' => 0,
+            'updated' => 0,
+            'moved_to_tmp' => 0,
+            'unchanged' => 0,
+            'failed' => 0,
+            'errors' => [],
+            'created_users' => [],
+            'updated_users' => [],
+            'unchanged_users' => [],
+        ];
+
+        // 배치 처리로 생성/업데이트
+        $this->batchProcessor->processInChunks($dbUsers, function($chunk) use (&$results, $adUsers) {
+            foreach ($chunk as $user) {
+                try {
+                    $result = $this->syncUser($user, $adUsers);
+                    if ($result === 'failed') {
+                        $results['failed']++;
+                        $results['errors'][] = [
+                            'employee_id' => $user['id'],
+                            'error' => 'User sync action failed'
+                        ];
+                    } elseif ($result === 'unchanged') {
+                        $results['unchanged']++;
+                        $results['unchanged_users'][] = $this->formatUserSummary($user);
+                    } else {
+                        $results[$result]++;
+                        if ($result === 'created') {
+                            $results['created_users'][] = $this->formatUserSummary($user);
+                        } elseif ($result === 'updated') {
+                            $results['updated_users'][] = $this->formatUserSummary($user);
+                        }
+                    }
+                } catch (\Exception $e) {
+                    $this->logger->error('User sync failed', [
+                        'employee_id' => $user['id'],
+                        'error' => $e->getMessage()
+                    ]);
+                    $results['errors'][] = [
+                        'employee_id' => $user['id'],
+                        'error' => $e->getMessage()
+                    ];
+                }
+            }
+        });
+
+        // 삭제된 사용자 처리
+        $deletedResults = $this->handleDeletedUsers($adUsers);
+        $results = array_merge($results, $deletedResults);
+
+        $this->logger->info('User sync completed', $results);
+
+        return $results;
+    }
+
+    private function formatUserSummary(array $user): string
+    {
+        return sprintf('%s(%s)', $user['name'] ?? $user['id'], $user['employee_id'] ?? $user['id']);
+    }
+
+    /**
+     * 개별 사용자 동기화
+     */
+    private function syncUser(array $user, array $adUsers): string
+    {
+        // 부서 DN 조회
+        $departmentDn = $this->getDepartmentDn($user['department_id']);
+        if (!$departmentDn) {
+            $this->logger->warning('Department DN not found for user', [
+                'user_id' => $user['id'],
+                'department_id' => $user['department_id']
+            ]);
+            return 'failed';
+        }
+
+        $dn = $this->buildUserDn($user, $departmentDn);
+        $guid = $user['ad_object_guid'] ?? '';
+        $existingUser = $this->resolveExistingUser($adUsers, $guid);
+
+        if ($existingUser) {
+            // 기존 사용자 업데이트
+            if ($this->needsUpdate($user, $existingUser, $dn)) {
+                if ($this->updateUser($dn, $user, $existingUser)) {
+                    $this->updateUserAdInfo($user['id'], $dn, $guid);
+                    return 'updated';
+                }
+                return 'failed';
+            }
+        } else {
+            // 새 사용자 생성
+            if ($this->createUser($dn, $user)) {
+                $guid = $this->ldapAdapter->fetchGuidByDn($dn);
+                if ($guid) {
+                    $this->updateUserAdInfo($user['id'], $dn, $guid);
+                }
+                return 'created';
+            }
+            return 'failed';
+        }
+
+        return 'unchanged';
+    }
+
+    private function resolveExistingUser(array $adUsers, string $guid): ?array
+    {
+        if ($guid === '') {
+            return null;
+        }
+
+        $existingUser = $this->findUserByGuid($adUsers, $guid);
+        if ($existingUser !== null) {
+            return $existingUser;
+        }
+
+        $dn = $this->ldapAdapter->fetchDnByGuid($guid);
+        if ($dn === null) {
+            return null;
+        }
+
+        return [
+            'dn' => $dn,
+            'objectGUID' => $guid,
+        ];
+    }
+
+    /**
+     * 사용자 생성
+     */
+    private function createUser(string $dn, array $user): bool
+    {
+        $password = $this->generatePassword($user);
+
+        $attributes = [
+            'samAccountName' => $user['employee_id'],
+            'userPrincipalName' => $user['email'],
+            'mail' => $user['email'],
+            'displayName' => $user['name'],
+            'department' => $user['department_name'] ?? '',
+            'title' => $user['position'] ?? '',
+            'unicodePwd' => $this->encodePassword($password),
+        ];
+
+        return $this->ldapAdapter->createUser($dn, $attributes);
+    }
+
+    /**
+     * 사용자 업데이트
+     */
+    private function updateUser(string $newDn, array $user, array $existingUser): bool
+    {
+        $oldDn = $existingUser['dn'];
+
+        if ($newDn === $oldDn) {
+            // DN 변경 없음 - 속성만 업데이트
+            $attributes = [
+                'userPrincipalName' => $user['email'],
+                'mail' => $user['email'],
+                'displayName' => $user['name'],
+                'department' => $user['department_name'] ?? '',
+                'title' => $user['position'] ?? '',
+            ];
+            return $this->ldapAdapter->updateEntry($oldDn, $attributes);
+        } else {
+            // DN 변경 - 이동 처리
+            $newParentDn = $this->extractParentDn($newDn);
+            $newRdn = $this->extractRdn($newDn);
+            return $this->ldapAdapter->moveEntry($oldDn, $newParentDn, $newRdn);
+        }
+    }
+
+    /**
+     * 삭제된 사용자 처리
+     */
+    public function handleDeletedUsers(array $adUsers): array
+    {
+        $results = [
+            'moved_to_tmp' => 0,
+            'deleted' => 0,
+            'errors' => []
+        ];
+
+        // DB에서 삭제된 사용자 조회
+        $dbDeletedUsers = $this->employeeRepository->fetchDeletedEmployees();
+        $dbDeletedGuids = array_flip(array_filter(array_column($dbDeletedUsers, 'ad_object_guid')));
+
+        foreach ($adUsers as $adUser) {
+            $guid = $adUser['objectGUID'];
+
+            // DB에서 삭제된 사용자인지 확인
+            if (isset($dbDeletedGuids[$guid])) {
+                try {
+                    $result = $this->handleDeletedUser($adUser, $dbDeletedUsers);
+                    if ($result === 'errors') {
+                        $results['errors'][] = [
+                            'guid' => $guid,
+                            'error' => 'Deleted user handling failed'
+                        ];
+                    } else {
+                        $results[$result]++;
+                    }
+                } catch (\Exception $e) {
+                    $this->logger->error('Deleted user handling failed', [
+                        'guid' => $guid,
+                        'error' => $e->getMessage()
+                    ]);
+                    $results['errors'][] = [
+                        'guid' => $guid,
+                        'error' => $e->getMessage()
+                    ];
+                }
+            }
+        }
+
+        return $results;
+    }
+
+    /**
+     * 개별 삭제된 사용자 처리
+     */
+    private function handleDeletedUser(array $adUser, array $dbDeletedUsers): string
+    {
+        $guid = $adUser['objectGUID'];
+        $dn = $adUser['dn'];
+
+        // 해당 사용자의 DB 정보 조회
+        $dbUser = $this->findUserByGuid($dbDeletedUsers, $guid);
+        if (!$dbUser) {
+            return 'errors';
+        }
+
+        $tmpOuDn = $this->config->get('ldap.tmp_users_ou');
+
+        // 부서가 여전히 존재하는지 확인
+        $departmentExists = $this->departmentExists($dbUser['department_id']);
+
+        if ($departmentExists) {
+            // 부서가 존재하면 tmp로 이동
+            $newParentDn = $tmpOuDn;
+            $newRdn = $this->generateTmpRdn($dn, $dbUser['id']);
+
+            if ($this->ldapAdapter->moveEntry($dn, $newParentDn, $newRdn)) {
+                return 'moved_to_tmp';
+            }
+        } else {
+            // 부서도 삭제되었으면 완전 삭제
+            if ($this->ldapAdapter->deleteEntry($dn)) {
+                return 'deleted';
+            }
+        }
+
+        return 'errors';
+    }
+
+    /**
+     * 부서 존재 여부 확인
+     */
+    private function departmentExists(int $departmentId): bool
+    {
+        $dept = $this->departmentRepository->findById($departmentId);
+        return $dept && $dept['status'] === 'active';
+    }
+
+    /**
+     * tmp OU용 RDN 생성
+     */
+    private function generateTmpRdn(string $originalDn, int $userId): string
+    {
+        $timestamp = date('Ymd_His');
+        return "CN=DELETED_{$userId}_{$timestamp}";
+    }
+
+    /**
+     * 사용자 DN 생성
+     */
+    private function buildUserDn(array $user, string $departmentDn): string
+    {
+        return "CN={$user['name']},{$departmentDn}";
+    }
+
+    /**
+     * 부서 DN 조회
+     */
+    private function getDepartmentDn(int $departmentId): ?string
+    {
+        $dept = $this->departmentRepository->findById($departmentId);
+        return $dept['ad_dn'] ?? null;
+    }
+
+    /**
+     * 패스워드 생성
+     */
+    private function generatePassword(array $user): string
+    {
+        $prefix = $this->config->get('password.prefix');
+        $suffix = $this->config->get('password.suffix');
+        $length = $this->config->get('password.length');
+
+        // 기본 패스워드 생성 로직
+        $basePassword = $prefix . $user['employee_id'] . $suffix;
+
+        // 길이 맞추기
+        if (strlen($basePassword) < $length) {
+            $basePassword .= str_repeat('0', $length - strlen($basePassword));
+        }
+
+        return substr($basePassword, 0, $length);
+    }
+
+    /**
+     * LDAP용 패스워드 인코딩
+     */
+    private function encodePassword(string $password): string
+    {
+        return iconv('UTF-8', 'UTF-16LE', '"' . $password . '"');
+    }
+
+    /**
+     * GUID로 사용자 찾기
+     */
+    private function findUserByGuid(array $users, string $guid): ?array
+    {
+        foreach ($users as $user) {
+            if (($user['objectGUID'] ?? $user['ad_object_guid'] ?? '') === $guid) {
+                return $user;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 업데이트 필요 여부 확인
+     */
+    private function needsUpdate(array $dbUser, array $adUser, string $expectedDn): bool
+    {
+        $adDn = $adUser['dn'] ?? '';
+
+        // DN 변경 확인
+        if ($expectedDn !== $adDn) {
+            return true;
+        }
+
+        // 속성 변경 확인
+        $checks = [
+            'userPrincipalName' => $dbUser['email'],
+            'mail' => $dbUser['email'],
+            'displayName' => $dbUser['name'],
+            'department' => $dbUser['department_name'] ?? '',
+            'title' => $dbUser['position'] ?? '',
+        ];
+
+        foreach ($checks as $attr => $expectedValue) {
+            if (array_key_exists($attr, $adUser) && $adUser[$attr] !== $expectedValue) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * DB의 사용자 AD 정보 업데이트
+     */
+    private function updateUserAdInfo(int $id, string $dn, string $guid): void
+    {
+        $this->employeeRepository->updateAdInfo($id, $dn, $guid);
+    }
+
+    /**
+     * RDN 추출
+     */
+    private function extractRdn(string $dn): string
+    {
+        $parts = explode(',', $dn, 2);
+        return $parts[0];
+    }
+
+    /**
+     * 부모 DN 추출
+     */
+    private function extractParentDn(string $dn): string
+    {
+        $parts = explode(',', $dn, 2);
+        return $parts[1];
+    }
+}
