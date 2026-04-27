@@ -342,8 +342,8 @@ try {
     ];
 
     $userStats = [
-        'total' => count($employeeRepository->fetchAllEmployees()),
-        'active' => count($employeeRepository->fetchActiveEmployees())
+        'total' => $employeeRepository->countAllEmployees(),
+        'active' => $employeeRepository->countActiveEmployees()
     ];
 
 } catch (Exception $e) {

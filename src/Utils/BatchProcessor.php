@@ -31,12 +31,14 @@ final class BatchProcessor
      */
     public function processInChunks(array $data, callable $processor): void
     {
-        $chunks = array_chunk($data, $this->currentChunkSize);
+        $totalItems = count($data);
+        $totalChunks = (int)ceil($totalItems / $this->currentChunkSize);
 
-        foreach ($chunks as $index => $chunk) {
+        for ($index = 0, $offset = 0; $offset < $totalItems; $index++, $offset += $this->currentChunkSize) {
+            $chunk = array_slice($data, $offset, $this->currentChunkSize);
             $this->logger->info('Processing chunk', [
                 'chunk' => $index + 1,
-                'total_chunks' => count($chunks),
+                'total_chunks' => $totalChunks,
                 'chunk_size' => count($chunk),
                 'current_chunk_size' => $this->currentChunkSize
             ]);

@@ -42,9 +42,19 @@ interface LdapAdapterInterface
     public function searchOuFull(string $baseDn, array $attributes = []): array;
 
     /**
+     * OU page search. Cookie is adapter-specific and null/empty means first page.
+     */
+    public function searchOuFullPaged(string $baseDn, int $pageSize, ?string $cookie = null, array $attributes = []): array;
+
+    /**
      * 사용자 검색 (정합성 모드용 전체 조회)
      */
     public function searchUsersFull(string $baseDn, array $attributes = []): array;
+
+    /**
+     * User page search. Cookie is adapter-specific and null/empty means first page.
+     */
+    public function searchUsersFullPaged(string $baseDn, int $pageSize, ?string $cookie = null, array $attributes = []): array;
 
     /**
      * OU 생성

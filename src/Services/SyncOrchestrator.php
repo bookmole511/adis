@@ -27,45 +27,45 @@ final class SyncOrchestrator
     ) {}
 
     /**
-     * 동기화 실행
+     * Run a synchronization job.
      */
     public function run(string $mode = 'normal'): array
     {
         $startTime = microtime(true);
-        $startMemory = $this->memoryMonitor->getCurrentUsage();
+        $this->memoryMonitor->getCurrentUsage();
 
         $this->logger->info('Sync started', ['mode' => $mode]);
 
         try {
-            // tmp 컨테이너 확인 및 생성
+            // Ensure temporary AD containers exist before sync work starts.
             $tmpCleanup = new TmpCleanupService($this->ldapAdapter, $this->config, $this->logger);
             $tmpCleanup->ensureTmpContainers();
 
-            // DB 데이터 조회
+            // Load the department tree and count users without loading every user row.
             $dbDepartments = $this->departmentRepository->fetchActiveDepartments();
-            $dbUsers = $this->employeeRepository->fetchActiveEmployees();
+            $dbUserTotal = $this->employeeRepository->countActiveEmployees();
 
             $syncResults = [
                 'mode' => $mode,
                 'departments' => ['total' => count($dbDepartments)],
-                'users' => ['total' => count($dbUsers)],
+                'users' => ['total' => $dbUserTotal],
             ];
 
             if ($mode === 'consistency') {
-                // 정합성 모드: AD와 DB 모두 조회하여 비교
-                $syncResults = $this->runConsistencyMode($dbDepartments, $dbUsers, $syncResults);
+                // Consistency mode compares DB data with paged AD data.
+                $syncResults = $this->runConsistencyMode($dbDepartments, $syncResults);
             } elseif ($mode === 'mock') {
-                $syncResults = $this->runNormalMode($dbDepartments, $dbUsers, $syncResults, true);
+                $syncResults = $this->runNormalMode($dbDepartments, $syncResults);
             } else {
-                // 기본 모드: AD 조회 최소화
-                $syncResults = $this->runNormalMode($dbDepartments, $dbUsers, $syncResults);
+                // Normal mode keeps AD reads targeted and processes DB users by page.
+                $syncResults = $this->runNormalMode($dbDepartments, $syncResults);
             }
 
-            // tmp 데이터 정리
+            // Clean up expired temporary AD data.
             $cleanupResults = $tmpCleanup->cleanup();
             $syncResults['cleanup'] = $cleanupResults;
 
-            // 결과 로깅
+            // Record performance and sync results.
             $endTime = microtime(true);
             $duration = round($endTime - $startTime, 2);
             $peakMemory = $this->memoryMonitor->getPeakUsageMB();
@@ -80,11 +80,10 @@ final class SyncOrchestrator
             $this->logger->info('Sync completed successfully', $syncResults);
 
             return $syncResults;
-
         } catch (\Exception $e) {
             $this->logger->error('Sync failed', ['error' => $e->getMessage()]);
 
-            // 실패 로깅
+            // Record failed sync results before rethrowing.
             $this->logSyncResults([
                 'mode' => $mode,
                 'status' => 'error',
@@ -100,27 +99,15 @@ final class SyncOrchestrator
     }
 
     /**
-     * 기본 모드 실행 (AD 조회 최소화)
+     * Run normal sync mode with targeted AD reads and paged DB user processing.
      */
-    private function runNormalMode(array $dbDepartments, array $dbUsers, array $syncResults, bool $loadAdData = false): array
+    private function runNormalMode(array $dbDepartments, array $syncResults): array
     {
         $this->logger->info('Running normal mode sync');
 
         $adDepartments = [];
-        $adUsers = [];
 
-        if ($loadAdData) {
-            $baseDn = $this->config->get('ldap.base_dn');
-            $adDepartments = $this->ldapAdapter->searchOuFull($baseDn);
-            $adUsers = $this->ldapAdapter->searchUsersFull($baseDn);
-
-            $syncResults['ad_data'] = [
-                'departments' => count($adDepartments),
-                'users' => count($adUsers),
-            ];
-        }
-
-        // 부서 동기화
+        // Synchronize departments first so user parent OUs exist.
         $ouSync = new OuSyncService(
             $this->ldapAdapter,
             $this->departmentRepository,
@@ -133,7 +120,7 @@ final class SyncOrchestrator
         $deptResults = $ouSync->syncTree($dbDepartments, $adDepartments);
         $syncResults['departments'] = array_merge($syncResults['departments'], $deptResults);
 
-        // 사용자 동기화
+        // Synchronize users in configurable DB pages.
         $userSync = new UserSyncService(
             $this->ldapAdapter,
             $this->employeeRepository,
@@ -144,52 +131,55 @@ final class SyncOrchestrator
             $this->memoryMonitor
         );
 
-        $userResults = $userSync->syncUsers($dbUsers, $adUsers);
+        $userResults = $userSync->syncUsersPaged(
+            (int)$this->config->get('sync.user_page_size', 10000),
+            (int)$this->config->get('sync.ldap_page_size', 1000)
+        );
         $syncResults['users'] = array_merge($syncResults['users'], $userResults);
 
         return $syncResults;
     }
 
     /**
-     * 정합성 모드 실행 (AD와 DB 비교 및 보고)
+     * Run consistency mode. AD users are read by pages, never as one full array.
      */
-    private function runConsistencyMode(array $dbDepartments, array $dbUsers, array $syncResults): array
+    private function runConsistencyMode(array $dbDepartments, array $syncResults): array
     {
         $this->logger->info('Running consistency mode - comparing AD and DB');
 
-        // AD 데이터 조회
-        $adDepartments = $this->ldapAdapter->searchOuFull($this->config->get('ldap.base_dn'));
-        $adUsers = $this->ldapAdapter->searchUsersFull($this->config->get('ldap.base_dn'));
+        $adDepartments = $this->collectPagedOuData();
 
         $syncResults['ad_data'] = [
             'departments' => count($adDepartments),
-            'users' => count($adUsers),
+            'users' => 0,
         ];
 
-        // Delta 감지 (DB 기준)
+        // Detect department deltas using DB as the source of truth.
         $deltaDetector = new DeltaDetector($this->logger);
         $deptChanges = $deltaDetector->detectDepartmentChanges($dbDepartments, $adDepartments);
-        $userChanges = $deltaDetector->detectUserChanges($dbUsers, $adUsers);
 
         $syncResults['changes'] = [
             'departments' => $deptChanges,
-            'users' => $userChanges,
+            'users' => ['create' => 0, 'update' => 0],
         ];
 
-        // DB 기준으로 AD 업데이트 (기본 모드와 동일)
-        $syncResults = $this->runNormalMode($dbDepartments, $dbUsers, $syncResults);
+        // Apply the normal DB-to-AD sync after consistency checks.
+        $syncResults = $this->runNormalMode($dbDepartments, $syncResults);
 
-        // 추가: AD에만 있는 데이터 보고 (삭제되지 않은 데이터)
+        // Report AD-only records. User report items are capped to avoid memory growth.
+        $adOnlyUsers = $this->findAdOnlyUsersPaged();
+        $syncResults['ad_data']['users'] = $adOnlyUsers['total'];
+
         $syncResults['ad_only_data'] = [
             'departments' => $this->findAdOnlyDepartments($dbDepartments, $adDepartments),
-            'users' => $this->findAdOnlyUsers($dbUsers, $adUsers),
+            'users' => $adOnlyUsers['items'],
         ];
 
         return $syncResults;
     }
 
     /**
-     * 삭제 처리 (삭제된 항목들을 tmp로 이동하거나 삭제)
+     * Move or delete records that were marked as deleted in DB.
      */
     public function handleDeletions(): array
     {
@@ -202,11 +192,9 @@ final class SyncOrchestrator
         ];
 
         try {
-            // AD의 모든 데이터 조회
-            $adDepartments = $this->ldapAdapter->searchOuFull($this->config->get('ldap.base_dn'));
-            $adUsers = $this->ldapAdapter->searchUsersFull($this->config->get('ldap.base_dn'));
+            $adDepartments = $this->collectPagedOuData();
 
-            // 삭제된 부서 처리
+            // Handle deleted departments.
             $ouSync = new OuSyncService(
                 $this->ldapAdapter,
                 $this->departmentRepository,
@@ -220,7 +208,7 @@ final class SyncOrchestrator
             $results['departments_moved_to_tmp'] = $deptResults['moved_to_tmp'];
             $results['errors'] = array_merge($results['errors'], $deptResults['errors']);
 
-            // 삭제된 사용자 처리
+            // Handle deleted users using paged AD reads.
             $userSync = new UserSyncService(
                 $this->ldapAdapter,
                 $this->employeeRepository,
@@ -231,10 +219,9 @@ final class SyncOrchestrator
                 $this->memoryMonitor
             );
 
-            $userResults = $userSync->handleDeletedUsers($adUsers);
+            $userResults = $userSync->handleDeletedUsersPaged((int)$this->config->get('sync.ldap_page_size', 1000));
             $results['users_moved_to_tmp'] = $userResults['moved_to_tmp'];
             $results['errors'] = array_merge($results['errors'], $userResults['errors']);
-
         } catch (\Exception $e) {
             $this->logger->error('Deletion handling failed', ['error' => $e->getMessage()]);
             $results['errors'][] = $e->getMessage();
@@ -246,7 +233,7 @@ final class SyncOrchestrator
     }
 
     /**
-     * 동기화 결과 로깅
+     * Persist a compact sync result summary.
      */
     private function logSyncResults(array $results): void
     {
@@ -277,7 +264,7 @@ final class SyncOrchestrator
     }
 
     /**
-     * AD에만 있는 부서 찾기
+     * Find departments that exist only in AD.
      */
     private function findAdOnlyDepartments(array $dbDepartments, array $adDepartments): array
     {
@@ -295,20 +282,55 @@ final class SyncOrchestrator
     }
 
     /**
-     * AD에만 있는 사용자 찾기
+     * Collect OUs through LDAP paging.
      */
-    private function findAdOnlyUsers(array $dbUsers, array $adUsers): array
+    private function collectPagedOuData(): array
     {
-        $dbGuids = array_flip(array_filter(array_column($dbUsers, 'ad_object_guid')));
+        $baseDn = $this->config->get('ldap.base_dn');
+        $pageSize = (int)$this->config->get('sync.ldap_page_size', 1000);
+        $cookie = null;
+        $entries = [];
+
+        do {
+            $page = $this->ldapAdapter->searchOuFullPaged($baseDn, $pageSize, $cookie);
+            $entries = array_merge($entries, $page['entries']);
+            $cookie = $page['cookie'];
+        } while ($page['has_more']);
+
+        return $entries;
+    }
+
+    /**
+     * Find AD-only users through LDAP paging and cap returned detail rows.
+     */
+    private function findAdOnlyUsersPaged(): array
+    {
+        $baseDn = $this->config->get('ldap.base_dn');
+        $pageSize = (int)$this->config->get('sync.ldap_page_size', 1000);
+        $cookie = null;
         $adOnly = [];
+        $total = 0;
+        $truncated = false;
 
-        foreach ($adUsers as $adUser) {
-            $guid = $adUser['objectGUID'] ?? '';
-            if ($guid !== '' && !isset($dbGuids[$guid])) {
-                $adOnly[] = $adUser;
+        do {
+            $page = $this->ldapAdapter->searchUsersFullPaged($baseDn, $pageSize, $cookie, ['objectGUID', 'dn']);
+            $total += count($page['entries']);
+
+            foreach ($page['entries'] as $adUser) {
+                $guid = $adUser['objectGUID'] ?? '';
+                if (count($adOnly) < 1000 && $guid !== '' && !$this->employeeRepository->existsActiveGuid($guid)) {
+                    $adOnly[] = $adUser;
+                }
             }
-        }
 
-        return $adOnly;
+            if (!$truncated && count($adOnly) === 1000) {
+                $truncated = true;
+                $this->logger->warning('AD-only user report truncated', ['limit' => 1000]);
+            }
+
+            $cookie = $page['cookie'];
+        } while ($page['has_more']);
+
+        return ['total' => $total, 'items' => $adOnly];
     }
 }

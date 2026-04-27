@@ -40,6 +40,8 @@ $config = [
     'sync' => [
         'mode' => $_ENV['SYNC_MODE'] ?? SYNC_MODE_NORMAL,
         'chunk_size' => (int)($_ENV['SYNC_CHUNK_SIZE'] ?? $_ENV['CHUNK_MIN'] ?? SYNC_DEFAULT_CHUNK_SIZE),
+        'user_page_size' => (int)($_ENV['SYNC_USER_PAGE_SIZE'] ?? SYNC_DEFAULT_USER_PAGE_SIZE),
+        'ldap_page_size' => (int)($_ENV['SYNC_LDAP_PAGE_SIZE'] ?? SYNC_DEFAULT_LDAP_PAGE_SIZE),
         'tmp_retention_days' => (int)($_ENV['SYNC_TMP_RETENTION_DAYS'] ?? $_ENV['TMP_RETENTION_DAYS'] ?? SYNC_TMP_RETENTION_DAYS),
     ],
     'logging' => [

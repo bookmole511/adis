@@ -3,6 +3,10 @@
 .env.*
 !.env.example
 
+# sql
+/sql/
+/sql/*.sql
+
 # Composer dependencies
 /vendor/
 

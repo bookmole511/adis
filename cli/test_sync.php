@@ -56,13 +56,13 @@ try {
 
     echo "Departments:\n";
     echo "  Total: {$results['departments']['total']}\n";
-    echo "  Created: {$results['departments']['created'] ?? 0}\n";
-    echo "  Updated: {$results['departments']['updated'] ?? 0}\n\n";
+    echo "  Created: " . ($results['departments']['created'] ?? 0) . "\n";
+    echo "  Updated: " . ($results['departments']['updated'] ?? 0) . "\n\n";
 
     echo "Users:\n";
     echo "  Total: {$results['users']['total']}\n";
-    echo "  Created: {$results['users']['created'] ?? 0}\n";
-    echo "  Updated: {$results['users']['updated'] ?? 0}\n\n";
+    echo "  Created: " . ($results['users']['created'] ?? 0) . "\n";
+    echo "  Updated: " . ($results['users']['updated'] ?? 0) . "\n\n";
 
     if (isset($results['cleanup'])) {
         echo "Cleanup:\n";

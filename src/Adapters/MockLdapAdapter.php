@@ -107,9 +107,19 @@ final class MockLdapAdapter implements LdapAdapterInterface
         return $this->searchOuBasic($baseDn, array_merge(['whenCreated', 'whenChanged', 'description'], $attributes));
     }
 
+    public function searchOuFullPaged(string $baseDn, int $pageSize, ?string $cookie = null, array $attributes = []): array
+    {
+        return $this->slicePage($this->searchOuFull($baseDn, $attributes), $pageSize, $cookie);
+    }
+
     public function searchUsersFull(string $baseDn, array $attributes = []): array
     {
         return $this->searchUsersBasic($baseDn, array_merge(['whenCreated', 'whenChanged', 'department', 'title', 'mail', 'displayName', 'userPrincipalName'], $attributes));
+    }
+
+    public function searchUsersFullPaged(string $baseDn, int $pageSize, ?string $cookie = null, array $attributes = []): array
+    {
+        return $this->slicePage($this->searchUsersFull($baseDn, $attributes), $pageSize, $cookie);
     }
 
     public function createOu(string $dn, array $attributes = []): bool
@@ -259,6 +269,20 @@ final class MockLdapAdapter implements LdapAdapterInterface
             mt_rand(0, 0xffff),
             mt_rand(0, 0xffff)
         );
+    }
+
+    private function slicePage(array $entries, int $pageSize, ?string $cookie): array
+    {
+        $pageSize = max(1, $pageSize);
+        $offset = max(0, (int)($cookie ?? 0));
+        $page = array_slice($entries, $offset, $pageSize);
+        $nextOffset = $offset + count($page);
+
+        return [
+            'entries' => $page,
+            'cookie' => $nextOffset < count($entries) ? (string)$nextOffset : null,
+            'has_more' => $nextOffset < count($entries),
+        ];
     }
 
     private function extractOuFromDn(string $dn): string

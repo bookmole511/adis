@@ -97,13 +97,6 @@ try {
     echo "  Moved to tmp: " . (isset($results['users']['moved_to_tmp']) ? $results['users']['moved_to_tmp'] : 0) . "\n";
     echo "  Deleted: " . (isset($results['users']['deleted']) ? $results['users']['deleted'] : 0) . "\n\n";
 
-    if (isset($options['mock'])) {
-        echo "User Details:\n";
-        echo "  Created users: " . formatList($results['users']['created_users'] ?? []) . "\n";
-        echo "  Updated users: " . formatList($results['users']['updated_users'] ?? []) . "\n";
-        echo "  Unchanged users: " . formatList($results['users']['unchanged_users'] ?? []) . "\n\n";
-    }
-
     if (isset($results['cleanup'])) {
         echo "Cleanup:\n";
         echo "  Tmp departments deleted: {$results['cleanup']['tmp_departments_deleted']}\n";

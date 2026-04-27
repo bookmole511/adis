@@ -14,6 +14,8 @@ use Adis\Utils\MemoryMonitor;
 
 final class UserSyncService
 {
+    private bool $syncHistoryAvailable = true;
+
     public function __construct(
         private LdapAdapterInterface $ldapAdapter,
         private EmployeeRepository $employeeRepository,
@@ -36,9 +38,6 @@ final class UserSyncService
             'unchanged' => 0,
             'failed' => 0,
             'errors' => [],
-            'created_users' => [],
-            'updated_users' => [],
-            'unchanged_users' => [],
         ];
 
         // 배치 처리로 생성/업데이트
@@ -54,14 +53,8 @@ final class UserSyncService
                         ];
                     } elseif ($result === 'unchanged') {
                         $results['unchanged']++;
-                        $results['unchanged_users'][] = $this->formatUserSummary($user);
                     } else {
                         $results[$result]++;
-                        if ($result === 'created') {
-                            $results['created_users'][] = $this->formatUserSummary($user);
-                        } elseif ($result === 'updated') {
-                            $results['updated_users'][] = $this->formatUserSummary($user);
-                        }
                     }
                 } catch (\Exception $e) {
                     $this->logger->error('User sync failed', [
@@ -85,9 +78,64 @@ final class UserSyncService
         return $results;
     }
 
-    private function formatUserSummary(array $user): string
+    public function syncUsersPaged(int $pageSize, int $ldapPageSize): array
     {
-        return sprintf('%s(%s)', $user['name'] ?? $user['id'], $user['employee_id'] ?? $user['id']);
+        $results = [
+            'created' => 0,
+            'updated' => 0,
+            'moved_to_tmp' => 0,
+            'unchanged' => 0,
+            'failed' => 0,
+            'errors' => [],
+        ];
+
+        $pageSize = max(1, $pageSize);
+        $total = $this->employeeRepository->countActiveEmployees();
+
+        for ($offset = 0; $offset < $total; $offset += $pageSize) {
+            $dbUsers = $this->employeeRepository->fetchActiveEmployeesPage($pageSize, $offset);
+            $this->logger->info('Processing user page', [
+                'offset' => $offset,
+                'page_size' => count($dbUsers),
+                'total' => $total,
+            ]);
+
+            foreach ($dbUsers as $user) {
+                try {
+                    $result = $this->syncUser($user, []);
+                    if ($result === 'failed') {
+                        $results['failed']++;
+                        $results['errors'][] = [
+                            'employee_id' => $user['id'],
+                            'error' => 'User sync action failed'
+                        ];
+                    } elseif ($result === 'unchanged') {
+                        $results['unchanged']++;
+                    } else {
+                        $results[$result]++;
+                    }
+                } catch (\Exception $e) {
+                    $this->logger->error('User sync failed', [
+                        'employee_id' => $user['id'],
+                        'error' => $e->getMessage()
+                    ]);
+                    $results['errors'][] = [
+                        'employee_id' => $user['id'],
+                        'error' => $e->getMessage()
+                    ];
+                }
+            }
+
+            unset($dbUsers);
+            gc_collect_cycles();
+        }
+
+        $deletedResults = $this->handleDeletedUsersPaged($ldapPageSize);
+        $results = array_merge($results, $deletedResults);
+
+        $this->logger->info('User sync completed', $results);
+
+        return $results;
     }
 
     /**
@@ -114,6 +162,7 @@ final class UserSyncService
             if ($this->needsUpdate($user, $existingUser, $dn)) {
                 if ($this->updateUser($dn, $user, $existingUser)) {
                     $this->updateUserAdInfo($user['id'], $dn, $guid);
+                    $this->recordUserHistory($user, 'updated', $guid, $existingUser['dn'] ?? null, $dn);
                     return 'updated';
                 }
                 return 'failed';
@@ -125,6 +174,7 @@ final class UserSyncService
                 if ($guid) {
                     $this->updateUserAdInfo($user['id'], $dn, $guid);
                 }
+                $this->recordUserHistory($user, 'created', $guid ?? '', null, $dn);
                 return 'created';
             }
             return 'failed';
@@ -203,7 +253,7 @@ final class UserSyncService
     /**
      * 삭제된 사용자 처리
      */
-    public function handleDeletedUsers(array $adUsers): array
+    public function handleDeletedUsers(array $adUsers, ?array $dbDeletedUsers = null): array
     {
         $results = [
             'moved_to_tmp' => 0,
@@ -212,11 +262,14 @@ final class UserSyncService
         ];
 
         // DB에서 삭제된 사용자 조회
-        $dbDeletedUsers = $this->employeeRepository->fetchDeletedEmployees();
+        $dbDeletedUsers = $dbDeletedUsers ?? $this->employeeRepository->fetchDeletedEmployees();
         $dbDeletedGuids = array_flip(array_filter(array_column($dbDeletedUsers, 'ad_object_guid')));
 
         foreach ($adUsers as $adUser) {
-            $guid = $adUser['objectGUID'];
+            $guid = $adUser['objectGUID'] ?? '';
+            if ($guid === '') {
+                continue;
+            }
 
             // DB에서 삭제된 사용자인지 확인
             if (isset($dbDeletedGuids[$guid])) {
@@ -246,6 +299,30 @@ final class UserSyncService
         return $results;
     }
 
+    public function handleDeletedUsersPaged(int $ldapPageSize): array
+    {
+        $results = [
+            'moved_to_tmp' => 0,
+            'deleted' => 0,
+            'errors' => []
+        ];
+
+        $baseDn = $this->config->get('ldap.base_dn');
+        $cookie = null;
+        $dbDeletedUsers = $this->employeeRepository->fetchDeletedEmployees();
+
+        do {
+            $page = $this->ldapAdapter->searchUsersFullPaged($baseDn, $ldapPageSize, $cookie);
+            $pageResults = $this->handleDeletedUsers($page['entries'], $dbDeletedUsers);
+            $results['moved_to_tmp'] += $pageResults['moved_to_tmp'];
+            $results['deleted'] += $pageResults['deleted'];
+            $results['errors'] = array_merge($results['errors'], $pageResults['errors']);
+            $cookie = $page['cookie'];
+        } while ($page['has_more']);
+
+        return $results;
+    }
+
     /**
      * 개별 삭제된 사용자 처리
      */
@@ -271,11 +348,13 @@ final class UserSyncService
             $newRdn = $this->generateTmpRdn($dn, $dbUser['id']);
 
             if ($this->ldapAdapter->moveEntry($dn, $newParentDn, $newRdn)) {
+                $this->recordUserHistory($dbUser, 'moved_to_tmp', $guid, $dn, $newRdn . ',' . $newParentDn);
                 return 'moved_to_tmp';
             }
         } else {
             // 부서도 삭제되었으면 완전 삭제
             if ($this->ldapAdapter->deleteEntry($dn)) {
+                $this->recordUserHistory($dbUser, 'deleted', $guid, $dn, null);
                 return 'deleted';
             }
         }
@@ -395,6 +474,36 @@ final class UserSyncService
     private function updateUserAdInfo(int $id, string $dn, string $guid): void
     {
         $this->employeeRepository->updateAdInfo($id, $dn, $guid);
+    }
+
+    private function recordUserHistory(array $user, string $action, string $guid, ?string $oldDn, ?string $newDn): void
+    {
+        if (!$this->syncHistoryAvailable) {
+            return;
+        }
+
+        try {
+            $this->employeeRepository->recordSyncHistory([
+                'employee_id' => $user['id'] ?? null,
+                'employee_no' => $user['employee_id'] ?? null,
+                'action' => $action,
+                'ad_object_guid' => $guid,
+                'old_dn' => $oldDn,
+                'new_dn' => $newDn,
+                'details' => [
+                    'name' => $user['name'] ?? null,
+                    'department_id' => $user['department_id'] ?? null,
+                    'department_name' => $user['department_name'] ?? null,
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            $this->syncHistoryAvailable = false;
+            $this->logger->warning('Failed to record user sync history', [
+                'employee_id' => $user['id'] ?? null,
+                'action' => $action,
+                'error' => $e->getMessage(),
+            ]);
+        }
     }
 
     /**

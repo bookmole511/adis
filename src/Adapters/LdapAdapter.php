@@ -141,38 +141,24 @@ final class LdapAdapter implements LdapAdapterInterface
 
     public function searchOuFull(string $baseDn, array $attributes = []): array
     {
-        $this->ensureConnected();
+        return $this->collectPagedResults(fn (?string $cookie) => $this->searchOuFullPaged($baseDn, $this->getDefaultLdapPageSize(), $cookie, $attributes));
+    }
 
+    public function searchOuFullPaged(string $baseDn, int $pageSize, ?string $cookie = null, array $attributes = []): array
+    {
         $defaultAttrs = ['ou', 'objectGUID', 'whenCreated', 'whenChanged', 'description'];
-        $attributes = array_merge($defaultAttrs, $attributes);
-
-        try {
-            $filter = '(objectClass=organizationalUnit)';
-            $entries = $this->ldap->search($filter, $baseDn, Ldap::SEARCH_SCOPE_SUB, $attributes);
-
-            return $this->processEntries($entries);
-        } catch (LdapException $e) {
-            $this->logger->error('OU full search failed', ['baseDn' => $baseDn, 'error' => $e->getMessage()]);
-            return [];
-        }
+        return $this->pagedSearch('(objectClass=organizationalUnit)', $baseDn, array_merge($defaultAttrs, $attributes), $pageSize, $cookie);
     }
 
     public function searchUsersFull(string $baseDn, array $attributes = []): array
     {
-        $this->ensureConnected();
+        return $this->collectPagedResults(fn (?string $cookie) => $this->searchUsersFullPaged($baseDn, $this->getDefaultLdapPageSize(), $cookie, $attributes));
+    }
 
+    public function searchUsersFullPaged(string $baseDn, int $pageSize, ?string $cookie = null, array $attributes = []): array
+    {
         $defaultAttrs = ['cn', 'samAccountName', 'objectGUID', 'whenCreated', 'whenChanged', 'department', 'title', 'mail', 'displayName', 'userPrincipalName'];
-        $attributes = array_merge($defaultAttrs, $attributes);
-
-        try {
-            $filter = '(&(objectClass=user)(!(objectClass=computer)))';
-            $entries = $this->ldap->search($filter, $baseDn, Ldap::SEARCH_SCOPE_SUB, $attributes);
-
-            return $this->processEntries($entries);
-        } catch (LdapException $e) {
-            $this->logger->error('User full search failed', ['baseDn' => $baseDn, 'error' => $e->getMessage()]);
-            return [];
-        }
+        return $this->pagedSearch('(&(objectClass=user)(!(objectClass=computer)))', $baseDn, array_merge($defaultAttrs, $attributes), $pageSize, $cookie);
     }
 
     public function createOu(string $dn, array $attributes = []): bool
@@ -291,6 +277,101 @@ final class LdapAdapter implements LdapAdapterInterface
             $processed[] = $entry;
         }
         return $processed;
+    }
+
+    private function collectPagedResults(callable $searchPage): array
+    {
+        $allEntries = [];
+        $cookie = null;
+
+        do {
+            $page = $searchPage($cookie);
+            $allEntries = array_merge($allEntries, $page['entries']);
+            $cookie = $page['cookie'];
+        } while ($page['has_more']);
+
+        return $allEntries;
+    }
+
+    private function pagedSearch(string $filter, string $baseDn, array $attributes, int $pageSize, ?string $cookie): array
+    {
+        $this->ensureConnected();
+
+        $pageSize = max(1, $pageSize);
+        $cookie = $cookie ?? '';
+
+        try {
+            $resource = $this->ldap->getResource();
+            $controls = [[
+                'oid' => LDAP_CONTROL_PAGEDRESULTS,
+                'value' => [
+                    'size' => $pageSize,
+                    'cookie' => $cookie,
+                ],
+            ]];
+
+            $result = ldap_search($resource, $baseDn, $filter, $attributes, 0, 0, -1, LDAP_DEREF_NEVER, $controls);
+            if ($result === false) {
+                throw new \RuntimeException(ldap_error($resource));
+            }
+
+            $entries = ldap_get_entries($resource, $result);
+            $responseControls = [];
+            ldap_parse_result($resource, $result, $errCode, $matchedDn, $errorMessage, $referrals, $responseControls);
+
+            $nextCookie = $responseControls[LDAP_CONTROL_PAGEDRESULTS]['value']['cookie'] ?? '';
+
+            return [
+                'entries' => $this->processRawEntries($entries),
+                'cookie' => $nextCookie !== '' ? $nextCookie : null,
+                'has_more' => $nextCookie !== '',
+            ];
+        } catch (\Throwable $e) {
+            $this->logger->error('LDAP paged search failed', [
+                'baseDn' => $baseDn,
+                'filter' => $filter,
+                'page_size' => $pageSize,
+                'error' => $e->getMessage(),
+            ]);
+
+            return [
+                'entries' => [],
+                'cookie' => null,
+                'has_more' => false,
+            ];
+        }
+    }
+
+    private function processRawEntries(array $entries): array
+    {
+        $processed = [];
+        $count = (int)($entries['count'] ?? 0);
+
+        for ($i = 0; $i < $count; $i++) {
+            $entry = ['dn' => $entries[$i]['dn'] ?? ''];
+
+            foreach ($entries[$i] as $name => $value) {
+                if (is_int($name) || $name === 'count' || $name === 'dn') {
+                    continue;
+                }
+
+                $entry[$name] = $value;
+            }
+
+            if (isset($entry['objectguid'][0])) {
+                $entry['objectGUID'] = $this->unpackGuid($entry['objectguid'][0]);
+                unset($entry['objectguid']);
+            }
+
+            $processed[] = $this->normalizeEntryAttributes($entry);
+        }
+
+        return $processed;
+    }
+
+    private function getDefaultLdapPageSize(): int
+    {
+        return max(1, (int)$this->config->get('sync.ldap_page_size', 1000));
     }
 
     private function normalizeEntryAttributes(array $entry): array
