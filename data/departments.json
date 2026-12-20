@@ -1,0 +1,52 @@
+[
+    {
+        "id": 1,
+        "name": "총괄",
+        "parent_id": null,
+        "status": "active",
+        "ad_object_guid": "70d6b38d7b02c27b2c0e5189de2d1da7",
+        "ad_dn": "OU=총괄,DC=company,DC=local",
+        "created_at": "2026-12-20 05:08:32",
+        "updated_at": "2026-12-20 05:08:39"
+    },
+    {
+        "id": 2,
+        "name": "개발부",
+        "parent_id": 1,
+        "status": "active",
+        "ad_object_guid": "1f26bb5747966abb0072d720c28cb6e8",
+        "ad_dn": "OU=개발부,OU=총괄,DC=company,DC=local",
+        "created_at": "2026-12-20 05:08:32",
+        "updated_at": "2026-12-20 05:08:39"
+    },
+    {
+        "id": 3,
+        "name": "인사부",
+        "parent_id": 1,
+        "status": "active",
+        "ad_object_guid": "77a583b06052fec172a4e7d52a08433f",
+        "ad_dn": "OU=인사부,OU=총괄,DC=company,DC=local",
+        "created_at": "2026-12-20 05:08:32",
+        "updated_at": "2026-12-20 05:08:39"
+    },
+    {
+        "id": 4,
+        "name": "프론트엔드팀",
+        "parent_id": 2,
+        "status": "active",
+        "ad_object_guid": "b43e996df544f8a55840b29db9bdd237",
+        "ad_dn": "OU=프론트엔드팀,OU=개발부,OU=총괄,DC=company,DC=local",
+        "created_at": "2026-12-20 05:08:32",
+        "updated_at": "2026-12-20 05:08:39"
+    },
+    {
+        "id": 5,
+        "name": "백엔드팀",
+        "parent_id": 2,
+        "status": "active",
+        "ad_object_guid": "007ef3b7f3fc09af12395c6ec4929967",
+        "ad_dn": "OU=백엔드팀,OU=개발부,OU=총괄,DC=company,DC=local",
+        "created_at": "2026-12-20 05:08:32",
+        "updated_at": "2026-12-20 05:08:39"
+    }
+]

@@ -48,6 +48,15 @@ final class SyncLogRepository
             )
         ");
 
+        $status = $data['status'] ?? 'success';
+        // Schema ENUM is success/partial/failed. Older callers used "error".
+        if ($status === 'error') {
+            $status = 'failed';
+        }
+        if (!in_array($status, ['success', 'partial', 'failed'], true)) {
+            $status = 'failed';
+        }
+
         $params = [
             $data['sync_type'] ?? 'full',
             $data['mode'] ?? 'normal',
@@ -67,7 +76,7 @@ final class SyncLogRepository
             $data['end_time'] ?? null,
             $data['duration_seconds'] ?? 0,
             $data['memory_peak_mb'] ?? 0,
-            $data['status'] ?? 'success',
+            $status,
             $data['error_message'] ?? null,
         ];
 
@@ -112,6 +121,15 @@ final class SyncLogRepository
 
         $stmt->execute([$limit]);
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * 가장 최근 동기화 로그 조회
+     */
+    public function getLatestLog(): ?array
+    {
+        $logs = $this->getRecentLogs(1);
+        return $logs[0] ?? null;
     }
 
     /**
@@ -168,7 +186,7 @@ final class SyncLogRepository
             SELECT
                 COUNT(*) as total_syncs,
                 SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as successful_syncs,
-                SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as failed_syncs,
+                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed_syncs,
                 AVG(duration_seconds) as avg_duration,
                 MAX(memory_peak_mb) as max_memory_usage,
                 MAX(created_at) as last_sync_time
@@ -178,5 +196,50 @@ final class SyncLogRepository
 
         $stmt->execute();
         return $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    public function consistencySnapshotsAvailable(): bool
+    {
+        try {
+            $this->database->getConnection()->query('SELECT 1 FROM consistency_snapshots LIMIT 1');
+            return true;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    public function recordConsistencySnapshot(array $data): bool
+    {
+        $guidHex = \Adis\Utils\GuidHelper::toDatabaseHex($data['ad_object_guid'] ?? null)
+            ?? str_repeat('0', 32);
+
+        $stmt = $this->database->getConnection()->prepare("
+            INSERT INTO consistency_snapshots (
+                snapshot_type,
+                target_type,
+                ad_object_guid,
+                ad_dn,
+                ad_data,
+                db_data,
+                diff_summary,
+                conflict_reason,
+                sync_log_id,
+                created_at
+            ) VALUES (
+                ?, ?, UNHEX(?), ?, ?, ?, ?, ?, ?, NOW()
+            )
+        ");
+
+        return $stmt->execute([
+            $data['snapshot_type'] ?? 'consistency',
+            $data['target_type'] ?? 'employee',
+            $guidHex,
+            $data['ad_dn'] ?? null,
+            json_encode($data['ad_data'] ?? new \stdClass(), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+            isset($data['db_data']) ? json_encode($data['db_data'], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) : null,
+            isset($data['diff_summary']) ? json_encode($data['diff_summary'], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) : null,
+            $data['conflict_reason'] ?? null,
+            $data['sync_log_id'] ?? null,
+        ]);
     }
 }

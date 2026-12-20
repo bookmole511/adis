@@ -6,6 +6,8 @@ $config = require_once __DIR__ . '/../config/config.php';
 
 echo "ADIS - Test Sync with Mock Data\n\n";
 
+$logger = null;
+
 try {
     // 의존성 주입
     $database = new Adis\Core\Database($config);
@@ -33,7 +35,7 @@ try {
 
     // 테스트 데이터 생성
     echo "Creating test data...\n";
-    $this->createTestData($database);
+    createTestData($database);
 
     // 오케스트레이터 실행 (정합성 모드)
     $orchestrator = new Adis\Services\SyncOrchestrator(
@@ -74,7 +76,9 @@ try {
 
 } catch (Exception $e) {
     echo "\nERROR: " . $e->getMessage() . "\n";
-    $logger->error('Test sync failed', ['error' => $e->getMessage()]);
+    if ($logger instanceof Adis\Core\Logger) {
+        $logger->error('Test sync failed', ['error' => $e->getMessage()]);
+    }
     exit(1);
 } finally {
     // 연결 해제

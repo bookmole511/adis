@@ -7,6 +7,7 @@ namespace Adis\Adapters;
 use Adis\Core\Config;
 use Adis\Core\Logger;
 use Adis\Core\Database;
+use Adis\Utils\GuidHelper;
 
 final class MockLdapAdapter implements LdapAdapterInterface
 {
@@ -30,7 +31,9 @@ final class MockLdapAdapter implements LdapAdapterInterface
         }
 
         $this->connected = true;
-        $this->logger->info('Mock LDAP connection established');
+        $this->logger->info('Mock LDAP connection established', [
+            'base_dn' => (string)$this->config->get('ldap.base_dn', ''),
+        ]);
 
         if ($this->database !== null && empty($this->entries)) {
             $this->seedEntriesFromDatabase();
@@ -61,8 +64,55 @@ final class MockLdapAdapter implements LdapAdapterInterface
         $this->ensureConnected();
 
         foreach ($this->entries as $entry) {
-            if (($entry['objectGUID'] ?? null) === $guid) {
+            $entryGuid = GuidHelper::normalizeGuid((string)($entry['objectGUID'] ?? ''));
+            $wantedGuid = GuidHelper::normalizeGuid($guid);
+            if ($entryGuid !== null && $wantedGuid !== null && $entryGuid === $wantedGuid) {
                 return $entry['dn'] ?? null;
+            }
+        }
+
+        return null;
+    }
+
+    public function fetchUserDnBySamAccountName(string $samAccountName): ?string
+    {
+        $this->ensureConnected();
+
+        $samAccountName = trim($samAccountName);
+        if ($samAccountName === '') {
+            return null;
+        }
+
+        foreach ($this->entries as $entry) {
+            if (!isset($entry['objectClass']) || !in_array('user', $entry['objectClass'], true)) {
+                continue;
+            }
+            if (in_array('computer', $entry['objectClass'], true)) {
+                continue;
+            }
+
+            $entrySam = (string)($entry['samAccountName'] ?? $entry['samaccountname'] ?? '');
+            if ($entrySam !== '' && strcasecmp($entrySam, $samAccountName) === 0) {
+                return $entry['dn'] ?? null;
+            }
+        }
+
+        return null;
+    }
+
+    public function fetchEntry(string $dn, array $attributes = []): ?array
+    {
+        $this->ensureConnected();
+
+        foreach ($this->entries as $entry) {
+            if (($entry['dn'] ?? null) === $dn) {
+                if ($attributes === []) {
+                    $copy = $entry;
+                    unset($copy['unicodePwd']);
+                    return $copy;
+                }
+
+                return $this->filterAttributes($entry, $attributes);
             }
         }
 
@@ -126,6 +176,11 @@ final class MockLdapAdapter implements LdapAdapterInterface
     {
         $this->ensureConnected();
 
+        if ($this->dnExists($dn)) {
+            $this->logger->error('Mock OU creation failed', ['dn' => $dn, 'error' => 'Entry already exists']);
+            return false;
+        }
+
         $guid = $this->generateGuid();
 
         $entry = array_merge([
@@ -147,7 +202,13 @@ final class MockLdapAdapter implements LdapAdapterInterface
     {
         $this->ensureConnected();
 
+        if ($this->dnExists($dn)) {
+            $this->logger->error('Mock user creation failed', ['dn' => $dn, 'error' => 'Entry already exists']);
+            return false;
+        }
+
         $guid = $this->generateGuid();
+        unset($attributes['unicodePwd']);
 
         $entry = array_merge([
             'dn' => $dn,
@@ -155,10 +216,13 @@ final class MockLdapAdapter implements LdapAdapterInterface
             'objectGUID' => $guid,
             'cn' => $this->extractCnFromDn($dn),
             'samAccountName' => $attributes['samAccountName'] ?? $this->extractCnFromDn($dn),
-            'userAccountControl' => '512',
+            'userAccountControl' => '514',
             'whenCreated' => date('YmdHis.0Z'),
             'whenChanged' => date('YmdHis.0Z'),
         ], $attributes);
+
+        $entry['userAccountControl'] = '512';
+        $entry['pwdLastSet'] = '0';
 
         $this->entries[] = $entry;
         $this->logger->info('Mock user created', ['dn' => $dn, 'guid' => $guid]);
@@ -202,33 +266,69 @@ final class MockLdapAdapter implements LdapAdapterInterface
     {
         $this->ensureConnected();
 
-        foreach ($this->entries as &$entry) {
-            if (($entry['dn'] ?? null) === $dn) {
-                $entry['dn'] = $newRdn . ',' . $newParentDn;
-                $entry['whenChanged'] = date('YmdHis.0Z');
-                $this->logger->info('Mock entry moved', ['oldDn' => $dn, 'newDn' => $entry['dn']]);
-                return true;
-            }
+        $newDn = $newRdn . ',' . $newParentDn;
+        if (!$this->rewriteSubtreeDns($dn, $newDn)) {
+            return false;
         }
 
-        return false;
+        $this->logger->info('Mock entry moved', ['oldDn' => $dn, 'newDn' => $newDn]);
+        return true;
     }
 
     public function renameEntry(string $dn, string $newRdn): bool
     {
         $this->ensureConnected();
 
-        foreach ($this->entries as &$entry) {
-            if (($entry['dn'] ?? null) === $dn) {
-                $parts = explode(',', $dn, 2);
-                $entry['dn'] = $newRdn . ',' . $parts[1];
-                $entry['whenChanged'] = date('YmdHis.0Z');
-                $this->logger->info('Mock entry renamed', ['oldDn' => $dn, 'newDn' => $entry['dn']]);
-                return true;
-            }
+        $parts = explode(',', $dn, 2);
+        if (!isset($parts[1])) {
+            return false;
         }
 
-        return false;
+        $newDn = $newRdn . ',' . $parts[1];
+        if (!$this->rewriteSubtreeDns($dn, $newDn)) {
+            return false;
+        }
+
+        $this->logger->info('Mock entry renamed', ['oldDn' => $dn, 'newDn' => $newDn]);
+        return true;
+    }
+
+    /**
+     * Keep mock DN updates consistent with LDAP: renaming or moving an OU
+     * also rewrites nested department and user DNs.
+     */
+    private function rewriteSubtreeDns(string $oldDn, string $newDn): bool
+    {
+        $found = false;
+
+        foreach ($this->entries as &$entry) {
+            $entryDn = (string)($entry['dn'] ?? '');
+            if ($entryDn === '') {
+                continue;
+            }
+
+            if (strcasecmp($entryDn, $oldDn) === 0) {
+                $entry['dn'] = $newDn;
+                $entry['whenChanged'] = date('YmdHis.0Z');
+                $found = true;
+                continue;
+            }
+
+            if ($this->isDescendantDn($entryDn, $oldDn)) {
+                $entry['dn'] = substr($entryDn, 0, -strlen($oldDn)) . $newDn;
+                $entry['whenChanged'] = date('YmdHis.0Z');
+            }
+        }
+        unset($entry);
+
+        return $found;
+    }
+
+    private function isDescendantDn(string $dn, string $baseDn): bool
+    {
+        $tail = ',' . $baseDn;
+        return strlen($dn) > strlen($tail)
+            && strcasecmp(substr($dn, -strlen($tail)), $tail) === 0;
     }
 
     private function ensureConnected(): void
@@ -257,18 +357,19 @@ final class MockLdapAdapter implements LdapAdapterInterface
 
     private function generateGuid(): string
     {
-        // Return a 32-character hex string to match real LDAP GUID packing/unpacking behavior.
-        return sprintf(
-            '%04x%04x%04x%04x%04x%04x%04x%04x',
-            mt_rand(0, 0xffff),
-            mt_rand(0, 0xffff),
-            mt_rand(0, 0xffff),
-            mt_rand(0, 0xffff),
-            mt_rand(0, 0xffff),
-            mt_rand(0, 0xffff),
-            mt_rand(0, 0xffff),
-            mt_rand(0, 0xffff)
-        );
+        // Return a 32-character UUID hex string matching GuidHelper application format.
+        return GuidHelper::generateRandomGuid();
+    }
+
+    private function dnExists(string $dn): bool
+    {
+        foreach ($this->entries as $entry) {
+            if (strcasecmp((string)($entry['dn'] ?? ''), $dn) === 0) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function slicePage(array $entries, int $pageSize, ?string $cookie): array
@@ -305,13 +406,13 @@ final class MockLdapAdapter implements LdapAdapterInterface
     {
         $pdo = $this->database->getConnection();
 
-        $deptStmt = $pdo->query("SELECT ad_dn, LOWER(HEX(ad_object_guid)) AS ad_object_guid FROM departments WHERE ad_dn IS NOT NULL OR ad_object_guid IS NOT NULL");
+        $deptStmt = $pdo->query("SELECT ad_dn, ad_object_guid FROM departments WHERE ad_dn IS NOT NULL OR ad_object_guid IS NOT NULL");
         foreach ($deptStmt->fetchAll() as $row) {
             if (empty($row['ad_dn'])) {
                 continue;
             }
 
-            $guid = $row['ad_object_guid'] ?: $this->generateGuid();
+            $guid = GuidHelper::fromDatabase($row['ad_object_guid'] ?? null) ?: $this->generateGuid();
             $this->entries[] = [
                 'dn' => $row['ad_dn'],
                 'objectClass' => ['top', 'organizationalUnit'],
@@ -322,13 +423,13 @@ final class MockLdapAdapter implements LdapAdapterInterface
             ];
         }
 
-        $userStmt = $pdo->query("SELECT e.ad_dn, LOWER(HEX(e.ad_object_guid)) AS ad_object_guid, e.employee_id, e.name, e.email, e.position, d.name AS department_name FROM employees e LEFT JOIN departments d ON e.department_id = d.id WHERE e.ad_dn IS NOT NULL OR e.ad_object_guid IS NOT NULL");
+        $userStmt = $pdo->query("SELECT e.ad_dn, e.ad_object_guid, e.employee_id, e.name, e.email, e.position, d.name AS department_name FROM employees e LEFT JOIN departments d ON e.department_id = d.id WHERE e.ad_dn IS NOT NULL OR e.ad_object_guid IS NOT NULL");
         foreach ($userStmt->fetchAll() as $row) {
             if (empty($row['ad_dn'])) {
                 continue;
             }
 
-            $guid = $row['ad_object_guid'] ?: $this->generateGuid();
+            $guid = GuidHelper::fromDatabase($row['ad_object_guid'] ?? null) ?: $this->generateGuid();
             $this->entries[] = [
                 'dn' => $row['ad_dn'],
                 'objectClass' => ['top', 'person', 'organizationalPerson', 'user'],

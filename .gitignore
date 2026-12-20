@@ -4,16 +4,18 @@
 !.env.example
 
 # sql
-/sql/
-/sql/*.sql
+/sql/*
+!/sql/schema.sql
 
 # Composer dependencies
 /vendor/
 
 # Runtime logs and generated storage files
 /storage/logs/*.log
+/storage/logs/last-sync-alert.json
 /storage/cache/
 /storage/tmp/
+/storage/sessions/
 !/storage/.gitkeep
 !/storage/logs/.gitkeep
 
@@ -40,3 +42,9 @@ Desktop.ini
 *.bak
 *.tmp
 *.old
+
+# Local working notes
+todo.md
+
+# Project-local toolchain
+.tools/

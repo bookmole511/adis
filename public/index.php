@@ -1,25 +1,153 @@
+<?php
+
+$config = require_once __DIR__ . '/../config/config.php';
+require_once __DIR__ . '/web_auth.php';
+
+$loginError = adis_handle_login_post($config);
+$webAuthConfigured = adis_web_credentials_configured($config);
+$loggedIn = $webAuthConfigured && adis_is_logged_in();
+$csrfToken = $loggedIn || !$webAuthConfigured ? adis_csrf_token() : adis_csrf_token();
+
+if (!$loggedIn) {
+    $csrfToken = adis_csrf_token();
+    ?>
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ADIS 로그인</title>
+    <link href="assets/bootstrap/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body class="bg-light">
+    <div class="container" style="max-width: 420px; margin-top: 12vh;">
+        <div class="card">
+            <div class="card-header">
+                <h5 class="card-title mb-0">ADIS 로그인</h5>
+            </div>
+            <div class="card-body">
+                <?php if (!$webAuthConfigured): ?>
+                    <div class="alert alert-warning mb-0">웹 인증이 설정되지 않았습니다. `.env`에 `WEB_PASSWORD`를 설정하세요.</div>
+                <?php else: ?>
+                    <?php if ($loginError): ?>
+                        <div class="alert alert-danger"><?php echo htmlspecialchars($loginError, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?></div>
+                    <?php endif; ?>
+                    <form method="post" action="index.php">
+                        <input type="hidden" name="action" value="login">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>">
+                        <div class="mb-3">
+                            <label class="form-label" for="username">사용자</label>
+                            <input class="form-control" id="username" name="username" autocomplete="username" required>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label" for="password">비밀번호</label>
+                            <input class="form-control" id="password" name="password" type="password" autocomplete="current-password" required>
+                        </div>
+                        <button class="btn btn-primary w-100" type="submit">로그인</button>
+                    </form>
+                <?php endif; ?>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+    <?php
+    exit;
+}
+
+$dbStatus = '연결됨';
+$syncMode = $config->get('sync.mode') ?? 'normal';
+$recentLogs = [];
+$lastSync = '없음';
+$deptStats = ['total' => 0, 'active' => 0];
+$userStats = ['total' => 0, 'active' => 0];
+$syncAlert = Adis\Services\SyncAlertService::readAlertFile(
+    (string)$config->get('alerts.file', dirname(__DIR__) . '/storage/logs/last-sync-alert.json')
+);
+
+try {
+    $database = new Adis\Core\Database($config);
+    $syncLogRepository = new Adis\Repositories\SyncLogRepository($database);
+    $departmentRepository = new Adis\Repositories\DepartmentRepository($database);
+    $employeeRepository = new Adis\Repositories\EmployeeRepository($database);
+
+    $dbStatus = '연결됨';
+    $syncMode = $config->get('sync.mode');
+
+    $recentLogs = $syncLogRepository->getRecentLogs(5);
+    $latestLog = $syncLogRepository->getLatestLog();
+    if ($syncAlert === null && $latestLog && in_array(($latestLog['status'] ?? ''), ['failed', 'partial'], true)) {
+        $syncAlert = [
+            'status' => $latestLog['status'],
+            'mode' => $latestLog['mode'] ?? null,
+            'message' => $latestLog['error_message'] ?: ('마지막 동기화 상태: ' . $latestLog['status']),
+            'created_at' => $latestLog['created_at'] ?? null,
+        ];
+    }
+
+    $lastSyncLog = $syncLogRepository->getLastSuccessfulSync();
+    $lastSync = $lastSyncLog ? date('Y-m-d H:i:s', strtotime($lastSyncLog['created_at'])) : '없음';
+
+    $deptStats = [
+        'total' => count($departmentRepository->fetchAllDepartments()),
+        'active' => count($departmentRepository->fetchActiveDepartments())
+    ];
+
+    $userStats = [
+        'total' => $employeeRepository->countAllEmployees(),
+        'active' => $employeeRepository->countActiveEmployees()
+    ];
+
+} catch (Exception $e) {
+    $dbStatus = '연결 실패: ' . $e->getMessage();
+    $recentLogs = [];
+    $lastSync = '오류';
+    $deptStats = ['total' => 0, 'active' => 0];
+    $userStats = ['total' => 0, 'active' => 0];
+}
+
+?>
 <!DOCTYPE html>
 <html lang="ko">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ADIS - Active Directory Information Synchronization System</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.8.1/font/bootstrap-icons.css" rel="stylesheet">
+    <link href="assets/bootstrap/css/bootstrap.min.css" rel="stylesheet">
+    <link href="assets/bootstrap-icons/bootstrap-icons.css" rel="stylesheet">
 </head>
 <body class="bg-light">
     <nav class="navbar navbar-dark bg-primary">
         <div class="container">
-            <span class="navbar-brand mb-0 h1">
+            <a class="navbar-brand mb-0 h1 text-white text-decoration-none" href="index.php">
                 <i class="bi bi-diagram-3"></i> ADIS
-            </span>
-            <span class="navbar-text">
-                Active Directory Information Synchronization System
-            </span>
+            </a>
+            <div class="d-flex align-items-center gap-3">
+                <a class="navbar-text text-white text-decoration-none" href="index.php">대시보드</a>
+                <a class="navbar-text text-white text-decoration-none" href="org.php">부서/사용자</a>
+                <form method="post" action="index.php" class="mb-0">
+                    <input type="hidden" name="action" value="logout">
+                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>">
+                    <button class="btn btn-sm btn-outline-light" type="submit">로그아웃</button>
+                </form>
+                <span class="navbar-text d-none d-md-inline">
+                    Active Directory Information Synchronization System
+                </span>
+            </div>
         </div>
     </nav>
 
     <div class="container mt-4">
+        <?php if (is_array($syncAlert)): ?>
+            <div class="alert alert-<?php echo ($syncAlert['status'] ?? '') === 'partial' ? 'warning' : 'danger'; ?>" role="alert">
+                <i class="bi bi-exclamation-triangle"></i>
+                동기화 <?php echo ($syncAlert['status'] ?? '') === 'partial' ? '부분 실패' : '실패'; ?>:
+                <?php echo htmlspecialchars((string)($syncAlert['message'] ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>
+                <?php if (!empty($syncAlert['created_at'])): ?>
+                    <span class="text-muted">(<?php echo htmlspecialchars((string)$syncAlert['created_at'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>)</span>
+                <?php endif; ?>
+            </div>
+        <?php endif; ?>
         <div class="row">
             <div class="col-md-8">
                 <div class="card">
@@ -58,7 +186,7 @@
                                 <h6>다음 동기화</h6>
                                 <p class="text-muted">
                                     <i class="bi bi-calendar-event"></i>
-                                    예약됨
+                                    수동 실행
                                 </p>
                             </div>
                         </div>
@@ -81,9 +209,11 @@
                             <button class="btn btn-warning" onclick="runSync('consistency')">
                                 <i class="bi bi-search"></i> 정합성 검사
                             </button>
+                            <?php if ((bool)$config->get('web.allow_mock', false)): ?>
                             <button class="btn btn-secondary" onclick="runSync('mock')">
                                 <i class="bi bi-robot"></i> 모의 테스트
                             </button>
+                            <?php endif; ?>
                         </div>
                     </div>
                 </div>
@@ -244,8 +374,10 @@
         </div>
     </div>
 
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="assets/bootstrap/js/bootstrap.bundle.min.js"></script>
     <script>
+        const csrfToken = <?php echo json_encode($csrfToken, JSON_UNESCAPED_UNICODE); ?>;
+
         function runSync(mode) {
             const modal = new bootstrap.Modal(document.getElementById('syncModal'));
             const statusEl = document.getElementById('syncStatus');
@@ -253,7 +385,14 @@
             modal.show();
             statusEl.textContent = '동기화를 시작합니다...';
 
-            fetch('sync.php?mode=' + mode)
+            fetch('sync.php', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRF-Token': csrfToken
+                },
+                body: JSON.stringify({ mode: mode, csrf_token: csrfToken })
+            })
                 .then(response => response.json())
                 .then(data => {
                     statusEl.textContent = '동기화가 완료되었습니다.';
@@ -312,46 +451,3 @@
     </script>
 </body>
 </html>
-
-<?php
-
-// PHP 로직
-$config = require_once __DIR__ . '/../config/config.php';
-
-try {
-    $database = new Adis\Core\Database($config);
-    $syncLogRepository = new Adis\Repositories\SyncLogRepository($database);
-    $departmentRepository = new Adis\Repositories\DepartmentRepository($database);
-    $employeeRepository = new Adis\Repositories\EmployeeRepository($database);
-
-    // 시스템 상태
-    $dbStatus = '연결됨';
-    $syncMode = $config->get('sync.mode');
-
-    // 최근 동기화 로그
-    $recentLogs = $syncLogRepository->getRecentLogs(5);
-
-    // 마지막 동기화
-    $lastSyncLog = $syncLogRepository->getLastSuccessfulSync();
-    $lastSync = $lastSyncLog ? date('Y-m-d H:i:s', strtotime($lastSyncLog['created_at'])) : '없음';
-
-    // 통계
-    $deptStats = [
-        'total' => count($departmentRepository->fetchAllDepartments()),
-        'active' => count($departmentRepository->fetchActiveDepartments())
-    ];
-
-    $userStats = [
-        'total' => $employeeRepository->countAllEmployees(),
-        'active' => $employeeRepository->countActiveEmployees()
-    ];
-
-} catch (Exception $e) {
-    $dbStatus = '연결 실패: ' . $e->getMessage();
-    $recentLogs = [];
-    $lastSync = '오류';
-    $deptStats = ['total' => 0, 'active' => 0];
-    $userStats = ['total' => 0, 'active' => 0];
-}
-
-?>

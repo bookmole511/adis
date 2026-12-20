@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Adis\Repositories;
 
 use Adis\Core\Database;
+use Adis\Utils\GuidHelper;
 use PDO;
 
 final class DepartmentRepository
@@ -21,14 +22,14 @@ final class DepartmentRepository
         $pdo = $this->database->getConnection();
 
         $stmt = $pdo->prepare("
-            SELECT id, name, parent_id, ad_dn, LOWER(HEX(ad_object_guid)) AS ad_object_guid, status, created_at, updated_at
+            SELECT id, name, parent_id, ad_dn, ad_object_guid, status, created_at, updated_at
             FROM departments
             WHERE status = 'active'
             ORDER BY parent_id ASC, name ASC
         ");
 
         $stmt->execute();
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $this->hydrateRows($stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
     /**
@@ -39,7 +40,7 @@ final class DepartmentRepository
         $pdo = $this->database->getConnection();
 
         $stmt = $pdo->prepare("
-            SELECT id, name, parent_id, ad_dn, LOWER(HEX(ad_object_guid)) AS ad_object_guid, status, created_at, updated_at
+            SELECT id, name, parent_id, ad_dn, ad_object_guid, status, tmp_moved_at, created_at, updated_at
             FROM departments
             WHERE id = ?
         ");
@@ -47,7 +48,7 @@ final class DepartmentRepository
         $stmt->execute([$id]);
         $result = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        return $result ?: null;
+        return $result ? $this->hydrateRow($result) : null;
     }
 
     /**
@@ -55,18 +56,23 @@ final class DepartmentRepository
      */
     public function findByGuid(string $guid): ?array
     {
+        $storedGuid = GuidHelper::toDatabaseHex($guid);
+        if ($storedGuid === null) {
+            return null;
+        }
+
         $pdo = $this->database->getConnection();
 
         $stmt = $pdo->prepare("
-            SELECT id, name, parent_id, ad_dn, LOWER(HEX(ad_object_guid)) AS ad_object_guid, status, created_at, updated_at
+            SELECT id, name, parent_id, ad_dn, ad_object_guid, status, tmp_moved_at, created_at, updated_at
             FROM departments
             WHERE ad_object_guid = UNHEX(?)
         ");
 
-        $stmt->execute([$guid]);
+        $stmt->execute([$storedGuid]);
         $result = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        return $result ?: null;
+        return $result ? $this->hydrateRow($result) : null;
     }
 
     /**
@@ -77,13 +83,13 @@ final class DepartmentRepository
         $pdo = $this->database->getConnection();
 
         $stmt = $pdo->prepare("
-            SELECT id, name, parent_id, ad_dn, LOWER(HEX(ad_object_guid)) AS ad_object_guid, status, created_at, updated_at
+            SELECT id, name, parent_id, ad_dn, ad_object_guid, status, tmp_moved_at, created_at, updated_at
             FROM departments
             WHERE status = 'deleted'
         ");
 
         $stmt->execute();
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $this->hydrateRows($stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
     /**
@@ -91,6 +97,11 @@ final class DepartmentRepository
      */
     public function updateAdInfo(int $id, string $adDn, string $adGuid): bool
     {
+        $storedGuid = GuidHelper::toDatabaseHex($adGuid);
+        if ($storedGuid === null) {
+            return false;
+        }
+
         $pdo = $this->database->getConnection();
 
         $stmt = $pdo->prepare("
@@ -99,7 +110,7 @@ final class DepartmentRepository
             WHERE id = ?
         ");
 
-        return $stmt->execute([$adDn, $adGuid, $id]);
+        return $stmt->execute([$adDn, $storedGuid, $id]);
     }
 
     /**
@@ -118,6 +129,17 @@ final class DepartmentRepository
         return $stmt->execute([$status, $id]);
     }
 
+    public function markTmpMoved(int $id): bool
+    {
+        $stmt = $this->database->getConnection()->prepare("
+            UPDATE departments
+            SET tmp_moved_at = NOW(), updated_at = NOW()
+            WHERE id = ?
+        ");
+
+        return $stmt->execute([$id]);
+    }
+
     /**
      * 모든 부서 조회 (정합성 모드용)
      */
@@ -126,12 +148,23 @@ final class DepartmentRepository
         $pdo = $this->database->getConnection();
 
         $stmt = $pdo->prepare("
-            SELECT id, name, parent_id, ad_dn, LOWER(HEX(ad_object_guid)) AS ad_object_guid, status, created_at, updated_at
+            SELECT id, name, parent_id, ad_dn, ad_object_guid, status, created_at, updated_at
             FROM departments
             ORDER BY id ASC
         ");
 
         $stmt->execute();
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $this->hydrateRows($stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    private function hydrateRows(array $rows): array
+    {
+        return array_map(fn (array $row): array => $this->hydrateRow($row), $rows);
+    }
+
+    private function hydrateRow(array $row): array
+    {
+        $row['ad_object_guid'] = GuidHelper::fromDatabase($row['ad_object_guid'] ?? null);
+        return $row;
     }
 }

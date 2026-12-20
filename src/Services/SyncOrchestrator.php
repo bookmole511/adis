@@ -38,7 +38,13 @@ final class SyncOrchestrator
 
         try {
             // Ensure temporary AD containers exist before sync work starts.
-            $tmpCleanup = new TmpCleanupService($this->ldapAdapter, $this->config, $this->logger);
+            $tmpCleanup = new TmpCleanupService(
+                $this->ldapAdapter,
+                $this->config,
+                $this->logger,
+                $this->departmentRepository,
+                $this->employeeRepository
+            );
             $tmpCleanup->ensureTmpContainers();
 
             // Load the department tree and count users without loading every user row.
@@ -77,7 +83,19 @@ final class SyncOrchestrator
 
             $this->logSyncResults($syncResults);
 
-            $this->logger->info('Sync completed successfully', $syncResults);
+            $alerts = new SyncAlertService($this->config, $this->logger);
+            $summary = SyncAlertService::summarizeResults($syncResults);
+            if ($summary['partial']) {
+                $alerts->notify('partial', [
+                    'mode' => $mode,
+                    'message' => $summary['message'],
+                    'error_count' => $summary['error_count'],
+                ]);
+                $this->logger->warning('Sync completed with partial failures', $syncResults);
+            } else {
+                $alerts->clear();
+                $this->logger->info('Sync completed successfully', $syncResults);
+            }
 
             return $syncResults;
         } catch (\Exception $e) {
@@ -86,12 +104,18 @@ final class SyncOrchestrator
             // Record failed sync results before rethrowing.
             $this->logSyncResults([
                 'mode' => $mode,
-                'status' => 'error',
+                'status' => 'failed',
                 'error_message' => $e->getMessage(),
                 'performance' => [
                     'duration_seconds' => round(microtime(true) - $startTime, 2),
                     'peak_memory_mb' => $this->memoryMonitor->getPeakUsageMB(),
                 ],
+            ]);
+
+            (new SyncAlertService($this->config, $this->logger))->notify('failed', [
+                'mode' => $mode,
+                'message' => $e->getMessage(),
+                'error_count' => 1,
             ]);
 
             throw $e;
@@ -111,6 +135,7 @@ final class SyncOrchestrator
         $ouSync = new OuSyncService(
             $this->ldapAdapter,
             $this->departmentRepository,
+            $this->employeeRepository,
             $this->config,
             $this->logger,
             $this->batchProcessor,
@@ -148,20 +173,26 @@ final class SyncOrchestrator
         $this->logger->info('Running consistency mode - comparing AD and DB');
 
         $adDepartments = $this->collectPagedOuData();
+        $adUsers = $this->collectPagedUserData();
+        $dbUsers = $this->employeeRepository->fetchActiveEmployees();
 
         $syncResults['ad_data'] = [
             'departments' => count($adDepartments),
-            'users' => 0,
+            'users' => count($adUsers),
+            'ad_only_users' => 0,
         ];
 
-        // Detect department deltas using DB as the source of truth.
+        // Detect department and user deltas using DB as the source of truth.
         $deltaDetector = new DeltaDetector($this->logger);
         $deptChanges = $deltaDetector->detectDepartmentChanges($dbDepartments, $adDepartments);
+        $userChanges = $deltaDetector->detectUserChanges($dbUsers, $adUsers);
 
         $syncResults['changes'] = [
             'departments' => $deptChanges,
-            'users' => ['create' => 0, 'update' => 0],
+            'users' => $userChanges,
         ];
+
+        $this->recordConsistencySnapshots($deptChanges, $userChanges, $dbDepartments, $dbUsers, $adDepartments, $adUsers, $deltaDetector);
 
         // Apply the normal DB-to-AD sync after consistency checks.
         $syncResults = $this->runNormalMode($dbDepartments, $syncResults);
@@ -169,6 +200,7 @@ final class SyncOrchestrator
         // Report AD-only records. User report items are capped to avoid memory growth.
         $adOnlyUsers = $this->findAdOnlyUsersPaged();
         $syncResults['ad_data']['users'] = $adOnlyUsers['total'];
+        $syncResults['ad_data']['ad_only_users'] = $adOnlyUsers['ad_only_total'];
 
         $syncResults['ad_only_data'] = [
             'departments' => $this->findAdOnlyDepartments($dbDepartments, $adDepartments),
@@ -198,6 +230,7 @@ final class SyncOrchestrator
             $ouSync = new OuSyncService(
                 $this->ldapAdapter,
                 $this->departmentRepository,
+                $this->employeeRepository,
                 $this->config,
                 $this->logger,
                 $this->batchProcessor,
@@ -301,6 +334,109 @@ final class SyncOrchestrator
     }
 
     /**
+     * Collect users through LDAP paging.
+     */
+    private function collectPagedUserData(): array
+    {
+        $baseDn = $this->config->get('ldap.base_dn');
+        $pageSize = (int)$this->config->get('sync.ldap_page_size', 1000);
+        $cookie = null;
+        $entries = [];
+
+        do {
+            $page = $this->ldapAdapter->searchUsersFullPaged($baseDn, $pageSize, $cookie);
+            $entries = array_merge($entries, $page['entries']);
+            $cookie = $page['cookie'];
+        } while ($page['has_more']);
+
+        return $entries;
+    }
+
+    /**
+     * Persist consistency comparison snapshots when the table exists.
+     */
+    private function recordConsistencySnapshots(
+        array $deptChanges,
+        array $userChanges,
+        array $dbDepartments,
+        array $dbUsers,
+        array $adDepartments,
+        array $adUsers,
+        DeltaDetector $deltaDetector
+    ): void {
+        if (!$this->syncLogRepository->consistencySnapshotsAvailable()) {
+            $this->logger->error('consistency_snapshots table is missing; consistency comparison results will not be recorded.');
+            return;
+        }
+
+        $adDeptByGuid = [];
+        foreach ($adDepartments as $adDept) {
+            $guid = (string)($adDept['objectGUID'] ?? '');
+            if ($guid !== '') {
+                $adDeptByGuid[$guid] = $adDept;
+            }
+        }
+
+        $adUserByGuid = [];
+        $adUserBySam = [];
+        foreach ($adUsers as $adUser) {
+            $guid = (string)($adUser['objectGUID'] ?? '');
+            if ($guid !== '') {
+                $adUserByGuid[$guid] = $adUser;
+            }
+            $sam = strtolower((string)($adUser['samAccountName'] ?? $adUser['samaccountname'] ?? ''));
+            if ($sam !== '') {
+                $adUserBySam[$sam] = $adUser;
+            }
+        }
+
+        foreach (['create' => $deptChanges['create'] ?? [], 'update' => $deptChanges['update'] ?? []] as $reason => $rows) {
+            foreach ($rows as $dbDept) {
+                $guid = (string)($dbDept['ad_object_guid'] ?? '');
+                $adDept = $guid !== '' ? ($adDeptByGuid[$guid] ?? []) : [];
+                $this->syncLogRepository->recordConsistencySnapshot([
+                    'snapshot_type' => 'consistency',
+                    'target_type' => 'department',
+                    'ad_object_guid' => $guid !== '' ? $guid : ($adDept['objectGUID'] ?? null),
+                    'ad_dn' => $adDept['dn'] ?? ($dbDept['ad_dn'] ?? null),
+                    'ad_data' => $adDept,
+                    'db_data' => $dbDept,
+                    'diff_summary' => [
+                        'action' => $reason,
+                        'db_hash' => $deltaDetector->computeDataHash($dbDept),
+                    ],
+                    'conflict_reason' => $reason,
+                ]);
+            }
+        }
+
+        foreach (['create' => $userChanges['create'] ?? [], 'update' => $userChanges['update'] ?? []] as $reason => $rows) {
+            foreach ($rows as $dbUser) {
+                $guid = (string)($dbUser['ad_object_guid'] ?? '');
+                $adUser = $guid !== '' ? ($adUserByGuid[$guid] ?? []) : [];
+                if ($adUser === []) {
+                    $sam = strtolower((string)($dbUser['employee_id'] ?? ''));
+                    $adUser = $sam !== '' ? ($adUserBySam[$sam] ?? []) : [];
+                }
+
+                $this->syncLogRepository->recordConsistencySnapshot([
+                    'snapshot_type' => 'consistency',
+                    'target_type' => 'employee',
+                    'ad_object_guid' => $guid !== '' ? $guid : ($adUser['objectGUID'] ?? null),
+                    'ad_dn' => $adUser['dn'] ?? ($dbUser['ad_dn'] ?? null),
+                    'ad_data' => $adUser,
+                    'db_data' => $dbUser,
+                    'diff_summary' => [
+                        'action' => $reason,
+                        'db_hash' => $deltaDetector->computeDataHash($dbUser),
+                    ],
+                    'conflict_reason' => $reason,
+                ]);
+            }
+        }
+    }
+
+    /**
      * Find AD-only users through LDAP paging and cap returned detail rows.
      */
     private function findAdOnlyUsersPaged(): array
@@ -310,6 +446,7 @@ final class SyncOrchestrator
         $cookie = null;
         $adOnly = [];
         $total = 0;
+        $adOnlyTotal = 0;
         $truncated = false;
 
         do {
@@ -318,8 +455,11 @@ final class SyncOrchestrator
 
             foreach ($page['entries'] as $adUser) {
                 $guid = $adUser['objectGUID'] ?? '';
-                if (count($adOnly) < 1000 && $guid !== '' && !$this->employeeRepository->existsActiveGuid($guid)) {
-                    $adOnly[] = $adUser;
+                if ($guid !== '' && !$this->employeeRepository->existsActiveGuid($guid)) {
+                    $adOnlyTotal++;
+                    if (count($adOnly) < 1000) {
+                        $adOnly[] = $adUser;
+                    }
                 }
             }
 
@@ -331,6 +471,6 @@ final class SyncOrchestrator
             $cookie = $page['cookie'];
         } while ($page['has_more']);
 
-        return ['total' => $total, 'items' => $adOnly];
+        return ['total' => $total, 'ad_only_total' => $adOnlyTotal, 'items' => $adOnly];
     }
 }

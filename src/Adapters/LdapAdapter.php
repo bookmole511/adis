@@ -6,6 +6,9 @@ namespace Adis\Adapters;
 
 use Adis\Core\Config;
 use Adis\Core\Logger;
+use Adis\Utils\DnHelper;
+use Adis\Utils\GuidHelper;
+use Laminas\Ldap\Collection;
 use Laminas\Ldap\Ldap;
 use Laminas\Ldap\Exception\LdapException;
 
@@ -35,7 +38,24 @@ final class LdapAdapter implements LdapAdapterInterface
             'accountDomainNameShort' => null,
         ];
 
+        $this->applyTlsCertificateVerification($ldapConfig);
+
         $this->ldap = new Ldap($options);
+    }
+
+    private function applyTlsCertificateVerification(array $ldapConfig): void
+    {
+        if (!($ldapConfig['use_ssl'] || $ldapConfig['use_tls'])) {
+            return;
+        }
+
+        if (!defined('LDAP_OPT_X_TLS_REQUIRE_CERT') || !defined('LDAP_OPT_X_TLS_DEMAND') || !defined('LDAP_OPT_X_TLS_NEVER')) {
+            return;
+        }
+
+        $verify = (bool)($ldapConfig['tls_verify'] ?? true);
+        $requireCert = $verify ? LDAP_OPT_X_TLS_DEMAND : LDAP_OPT_X_TLS_NEVER;
+        ldap_set_option(null, LDAP_OPT_X_TLS_REQUIRE_CERT, $requireCert);
     }
 
     public function connectAndBind(): void
@@ -90,14 +110,75 @@ final class LdapAdapter implements LdapAdapterInterface
         $this->ensureConnected();
 
         try {
-            $filter = sprintf('(objectGUID=%s)', $this->packGuid($guid));
-            $entries = $this->ldap->search($filter, null, Ldap::SEARCH_SCOPE_SUB, ['dn']);
+            if (!GuidHelper::isValidGuid($guid)) {
+                return null;
+            }
 
-            if (!empty($entries)) {
-                return $entries[0]['dn'];
+            $filter = sprintf('(objectGUID=%s)', GuidHelper::toLdapFilterAssertion($guid));
+            $entries = $this->entriesToArray(
+                $this->ldap->search($filter, null, Ldap::SEARCH_SCOPE_SUB, ['dn'])
+            );
+
+            if ($entries !== []) {
+                return $entries[0]['dn'] ?? null;
             }
         } catch (LdapException $e) {
             $this->logger->warning('Failed to fetch DN by GUID', ['guid' => $guid, 'error' => $e->getMessage()]);
+        }
+
+        return null;
+    }
+
+    public function fetchUserDnBySamAccountName(string $samAccountName): ?string
+    {
+        $this->ensureConnected();
+
+        $samAccountName = trim($samAccountName);
+        if ($samAccountName === '') {
+            return null;
+        }
+
+        try {
+            $filter = sprintf(
+                '(&(objectClass=user)(!(objectClass=computer))(sAMAccountName=%s))',
+                DnHelper::escapeFilterValue($samAccountName)
+            );
+            $entries = $this->entriesToArray(
+                $this->ldap->search($filter, null, Ldap::SEARCH_SCOPE_SUB, ['dn'])
+            );
+
+            if ($entries !== []) {
+                return $entries[0]['dn'] ?? null;
+            }
+        } catch (LdapException $e) {
+            $this->logger->warning('Failed to fetch DN by sAMAccountName', [
+                'samAccountName' => $samAccountName,
+                'error' => $e->getMessage(),
+            ]);
+        }
+
+        return null;
+    }
+
+    public function fetchEntry(string $dn, array $attributes = []): ?array
+    {
+        $this->ensureConnected();
+
+        try {
+            $entry = $this->ldap->getEntry($dn, $attributes);
+            if (!$entry) {
+                return null;
+            }
+
+            $entry['dn'] = $entry['dn'] ?? $dn;
+            if (isset($entry['objectguid'][0])) {
+                $entry['objectGUID'] = $this->unpackGuid($entry['objectguid'][0]);
+                unset($entry['objectguid']);
+            }
+
+            return $this->normalizeEntryAttributes($entry);
+        } catch (LdapException $e) {
+            $this->logger->warning('Failed to fetch entry by DN', ['dn' => $dn, 'error' => $e->getMessage()]);
         }
 
         return null;
@@ -184,21 +265,61 @@ final class LdapAdapter implements LdapAdapterInterface
     {
         $this->ensureConnected();
 
+        $password = $attributes['unicodePwd'] ?? null;
+        unset($attributes['unicodePwd'], $attributes['userAccountControl'], $attributes['pwdLastSet']);
+
+        if ($password !== null && !$this->canSetUnicodePassword()) {
+            $this->logger->error('User creation requires LDAPS or StartTLS before unicodePwd can be set', [
+                'dn' => $dn,
+                'use_ssl' => (bool)$this->config->get('ldap.use_ssl', false),
+                'use_tls' => (bool)$this->config->get('ldap.use_tls', false),
+            ]);
+            return false;
+        }
+
         $entry = array_merge([
             'objectClass' => ['top', 'person', 'organizationalPerson', 'user'],
             'cn' => $this->extractCnFromDn($dn),
             'samAccountName' => $attributes['samAccountName'] ?? $this->extractCnFromDn($dn),
-            'userAccountControl' => '512', // Normal account
+            'userAccountControl' => '514', // Disabled normal account until password is set
         ], $attributes);
 
         try {
             $this->ldap->add($dn, $entry);
-            $this->logger->info('User created', ['dn' => $dn]);
-            return true;
         } catch (LdapException $e) {
             $this->logger->error('User creation failed', ['dn' => $dn, 'error' => $e->getMessage()]);
             return false;
         }
+
+        if ($password !== null) {
+            try {
+                $this->ldap->update($dn, ['unicodePwd' => $password]);
+            } catch (LdapException $e) {
+                $this->logger->error('Failed to set unicodePwd; LDAPS or StartTLS is required', [
+                    'dn' => $dn,
+                    'error' => $e->getMessage(),
+                ]);
+                return false;
+            }
+        }
+
+        try {
+            $this->ldap->update($dn, [
+                'userAccountControl' => '512',
+                'pwdLastSet' => '0',
+            ]);
+            $this->logger->info('User created', ['dn' => $dn]);
+            return true;
+        } catch (LdapException $e) {
+            $this->logger->error('User enable failed after password set', ['dn' => $dn, 'error' => $e->getMessage()]);
+            return false;
+        }
+    }
+
+    private function canSetUnicodePassword(): bool
+    {
+        return (bool)$this->config->get('ldap.use_ssl', false)
+            || (bool)$this->config->get('ldap.use_tls', false);
     }
 
     public function updateEntry(string $dn, array $attributes): bool
@@ -234,8 +355,10 @@ final class LdapAdapter implements LdapAdapterInterface
         $this->ensureConnected();
 
         try {
-            $this->ldap->move($dn, $newParentDn, $newRdn, false);
-            $this->logger->info('Entry moved', ['dn' => $dn, 'newParent' => $newParentDn, 'newRdn' => $newRdn]);
+            // Laminas move() expects the full destination DN, not parent + RDN.
+            $newDn = $newRdn . ',' . $newParentDn;
+            $this->ldap->move($dn, $newDn, false);
+            $this->logger->info('Entry moved', ['dn' => $dn, 'newDn' => $newDn]);
             return true;
         } catch (LdapException $e) {
             $this->logger->error('Entry move failed', ['dn' => $dn, 'error' => $e->getMessage()]);
@@ -248,8 +371,16 @@ final class LdapAdapter implements LdapAdapterInterface
         $this->ensureConnected();
 
         try {
-            $this->ldap->rename($dn, $newRdn, null, false);
-            $this->logger->info('Entry renamed', ['dn' => $dn, 'newRdn' => $newRdn]);
+            // Laminas rename() expects the full destination DN, not only the new RDN.
+            $parts = explode(',', $dn, 2);
+            if (!isset($parts[1]) || $parts[1] === '') {
+                $this->logger->error('Entry rename failed', ['dn' => $dn, 'error' => 'Parent DN is missing']);
+                return false;
+            }
+
+            $newDn = $newRdn . ',' . $parts[1];
+            $this->ldap->rename($dn, $newDn, false);
+            $this->logger->info('Entry renamed', ['dn' => $dn, 'newDn' => $newDn]);
             return true;
         } catch (LdapException $e) {
             $this->logger->error('Entry rename failed', ['dn' => $dn, 'error' => $e->getMessage()]);
@@ -264,10 +395,10 @@ final class LdapAdapter implements LdapAdapterInterface
         }
     }
 
-    private function processEntries(array $entries): array
+    private function processEntries(Collection|array $entries): array
     {
         $processed = [];
-        foreach ($entries as $entry) {
+        foreach ($this->entriesToArray($entries) as $entry) {
             if (isset($entry['objectguid'])) {
                 $entry['objectGUID'] = $this->unpackGuid($entry['objectguid'][0]);
                 unset($entry['objectguid']);
@@ -277,6 +408,15 @@ final class LdapAdapter implements LdapAdapterInterface
             $processed[] = $entry;
         }
         return $processed;
+    }
+
+    private function entriesToArray(Collection|array $entries): array
+    {
+        if ($entries instanceof Collection) {
+            return $entries->toArray();
+        }
+
+        return $entries;
     }
 
     private function collectPagedResults(callable $searchPage): array
@@ -380,6 +520,8 @@ final class LdapAdapter implements LdapAdapterInterface
             'displayname' => 'displayName',
             'samaccountname' => 'samAccountName',
             'userprincipalname' => 'userPrincipalName',
+            'useraccountcontrol' => 'userAccountControl',
+            'pwdlastset' => 'pwdLastSet',
         ];
 
         foreach ($aliases as $source => $target) {
@@ -388,7 +530,7 @@ final class LdapAdapter implements LdapAdapterInterface
             }
         }
 
-        foreach (['cn', 'samAccountName', 'userPrincipalName', 'mail', 'displayName', 'department', 'title', 'dn'] as $attr) {
+        foreach (['cn', 'samAccountName', 'userPrincipalName', 'mail', 'displayName', 'department', 'title', 'dn', 'userAccountControl', 'useraccountcontrol', 'pwdLastSet', 'pwdlastset'] as $attr) {
             if (isset($entry[$attr]) && is_array($entry[$attr]) && array_key_exists(0, $entry[$attr])) {
                 $entry[$attr] = $entry[$attr][0];
             }
@@ -397,14 +539,9 @@ final class LdapAdapter implements LdapAdapterInterface
         return $entry;
     }
 
-    private function packGuid(string $guid): string
-    {
-        return pack('H*', $guid);
-    }
-
     private function unpackGuid(string $packedGuid): string
     {
-        return unpack('H*', $packedGuid)[1];
+        return GuidHelper::unpackGuid($packedGuid);
     }
 
     private function extractOuFromDn(string $dn): string

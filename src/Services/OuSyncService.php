@@ -6,6 +6,7 @@ namespace Adis\Services;
 
 use Adis\Adapters\LdapAdapterInterface;
 use Adis\Repositories\DepartmentRepository;
+use Adis\Repositories\EmployeeRepository;
 use Adis\Core\Config;
 use Adis\Core\Logger;
 use Adis\Utils\BatchProcessor;
@@ -16,6 +17,7 @@ final class OuSyncService
     public function __construct(
         private LdapAdapterInterface $ldapAdapter,
         private DepartmentRepository $departmentRepository,
+        private EmployeeRepository $employeeRepository,
         private Config $config,
         private Logger $logger,
         private BatchProcessor $batchProcessor,
@@ -36,9 +38,15 @@ final class OuSyncService
             'errors' => []
         ];
 
-        // 트리 구축
+        $this->memoryMonitor->getCurrentUsage();
+
+        // 트리 구축. 순환 참조가 있으면 build()가 예외를 던진다.
         $treeBuilder = new OuTreeBuilder($this->logger, $this->config->get('ldap.base_dn'));
         $tree = $treeBuilder->build($dbDepartments);
+        $treeErrors = $treeBuilder->validateTree($tree);
+        if ($treeErrors !== []) {
+            throw new \RuntimeException('Department tree is invalid: ' . implode('; ', $treeErrors));
+        }
         $flattened = $treeBuilder->flattenTree($tree);
 
         // 배치 처리로 생성/업데이트
@@ -85,10 +93,20 @@ final class OuSyncService
     private function syncDepartment(array $dept, array $adDepartments): string
     {
         $dn = $dept['computed_dn'];
-        $guid = $dept['ad_object_guid'] ?? '';
-        $existingDept = $this->resolveExistingDepartment($adDepartments, $guid);
+        $guid = (string)($dept['ad_object_guid'] ?? '');
+        $existingDept = $this->resolveExistingDepartment($adDepartments, $dept);
 
         if ($existingDept) {
+            $guid = (string)($existingDept['objectGUID'] ?? $guid);
+            if ($guid === '' && !empty($existingDept['dn'])) {
+                $guid = (string)($this->ldapAdapter->fetchGuidByDn((string)$existingDept['dn']) ?? '');
+            }
+
+            // Link an existing AD OU before deciding whether attributes need an update.
+            if ($guid !== '' && (string)($dept['ad_object_guid'] ?? '') !== $guid) {
+                $this->updateDepartmentAdInfo($dept['id'], (string)($existingDept['dn'] ?? $dn), $guid);
+            }
+
             // 기존 부서 업데이트
             if ($this->needsUpdate($dept, $existingDept)) {
                 if ($this->updateDepartment($dn, $dept, $existingDept['dn'])) {
@@ -112,26 +130,43 @@ final class OuSyncService
         return 'unchanged';
     }
 
-    private function resolveExistingDepartment(array $adDepartments, string $guid): ?array
+    private function resolveExistingDepartment(array $adDepartments, array $dept): ?array
     {
-        if ($guid === '') {
-            return null;
+        $guid = (string)($dept['ad_object_guid'] ?? '');
+        if ($guid !== '') {
+            $existingDept = $this->findDepartmentByGuid($adDepartments, $guid);
+            if ($existingDept !== null) {
+                return $existingDept;
+            }
+
+            $dn = $this->ldapAdapter->fetchDnByGuid($guid);
+            if ($dn !== null) {
+                return [
+                    'dn' => $dn,
+                    'objectGUID' => $guid,
+                ];
+            }
         }
 
-        $existingDept = $this->findDepartmentByGuid($adDepartments, $guid);
-        if ($existingDept !== null) {
-            return $existingDept;
+        foreach ([(string)($dept['computed_dn'] ?? ''), (string)($dept['ad_dn'] ?? '')] as $candidateDn) {
+            if ($candidateDn === '') {
+                continue;
+            }
+
+            $entry = $this->ldapAdapter->fetchEntry($candidateDn, ['objectGUID', 'ou', 'description']);
+            if ($entry === null) {
+                continue;
+            }
+
+            $entry['dn'] = $entry['dn'] ?? $candidateDn;
+            if (empty($entry['objectGUID'])) {
+                $entry['objectGUID'] = $this->ldapAdapter->fetchGuidByDn($candidateDn);
+            }
+
+            return $entry;
         }
 
-        $dn = $this->ldapAdapter->fetchDnByGuid($guid);
-        if ($dn === null) {
-            return null;
-        }
-
-        return [
-            'dn' => $dn,
-            'objectGUID' => $guid,
-        ];
+        return null;
     }
 
     /**
@@ -160,7 +195,15 @@ final class OuSyncService
         } else {
             // DN 변경 - 이름 변경으로 처리
             $newRdn = $this->extractRdn($newDn);
-            return $this->ldapAdapter->renameEntry($oldDn, $newRdn);
+            if (!$this->ldapAdapter->renameEntry($oldDn, $newRdn)) {
+                return false;
+            }
+
+            // LDAP/AD rename updates child DNs; keep DB ad_dn values in sync,
+            // including nested departments and users.
+            $this->rewriteStoredDns($oldDn, $newDn);
+            $this->refreshAdDnsUnder($newDn);
+            return true;
         }
     }
 
@@ -175,35 +218,62 @@ final class OuSyncService
             'errors' => []
         ];
 
-        // DB에서 삭제된 부서 조회
+        // Resolve deleted departments from DB GUIDs. Normal mode does not load every AD OU.
         $dbDeletedDepts = $this->departmentRepository->fetchDeletedDepartments();
-        $dbDeletedGuids = array_flip(array_filter(array_column($dbDeletedDepts, 'ad_object_guid')));
+        $pending = [];
 
-        foreach ($adDepartments as $adDept) {
-            $guid = $adDept['objectGUID'];
+        foreach ($dbDeletedDepts as $dbDept) {
+            $guid = (string)($dbDept['ad_object_guid'] ?? '');
+            if ($guid === '') {
+                continue;
+            }
 
-            // DB에서 삭제된 부서인지 확인
-            if (isset($dbDeletedGuids[$guid])) {
-                try {
-                    $result = $this->handleDeletedDepartment($adDept, $dbDeletedDepts);
-                    if ($result === 'errors') {
-                        $results['errors'][] = [
-                            'guid' => $guid,
-                            'error' => 'Deleted department handling failed'
-                        ];
-                    } else {
-                        $results[$result]++;
-                    }
-                } catch (\Exception $e) {
-                    $this->logger->error('Deleted department handling failed', [
-                        'guid' => $guid,
-                        'error' => $e->getMessage()
-                    ]);
+            $adDept = $this->findDepartmentByGuid($adDepartments, $guid);
+            if ($adDept === null) {
+                $dn = $this->ldapAdapter->fetchDnByGuid($guid);
+                if ($dn === null) {
+                    continue;
+                }
+                $adDept = [
+                    'dn' => $dn,
+                    'objectGUID' => $guid,
+                ];
+            }
+
+            $pending[] = [
+                'db' => $dbDept,
+                'ad' => $adDept,
+            ];
+        }
+
+        // Parents first so remaining children can be moved to tmp before a child
+        // department is processed on its own.
+        usort($pending, function (array $left, array $right): int {
+            return substr_count((string)($left['ad']['dn'] ?? ''), ',')
+                <=> substr_count((string)($right['ad']['dn'] ?? ''), ',');
+        });
+
+        foreach ($pending as $item) {
+            $guid = (string)($item['ad']['objectGUID'] ?? $item['db']['ad_object_guid'] ?? '');
+            try {
+                $result = $this->handleDeletedDepartment($item['ad'], $dbDeletedDepts);
+                if ($result === 'errors') {
                     $results['errors'][] = [
                         'guid' => $guid,
-                        'error' => $e->getMessage()
+                        'error' => 'Deleted department handling failed'
                     ];
+                } else {
+                    $results[$result]++;
                 }
+            } catch (\Exception $e) {
+                $this->logger->error('Deleted department handling failed', [
+                    'guid' => $guid,
+                    'error' => $e->getMessage()
+                ]);
+                $results['errors'][] = [
+                    'guid' => $guid,
+                    'error' => $e->getMessage()
+                ];
             }
         }
 
@@ -216,7 +286,10 @@ final class OuSyncService
     private function handleDeletedDepartment(array $adDept, array $dbDeletedDepts): string
     {
         $guid = $adDept['objectGUID'];
-        $dn = $adDept['dn'];
+        $dn = $this->ldapAdapter->fetchDnByGuid((string)$guid) ?? (string)($adDept['dn'] ?? '');
+        if ($dn === '') {
+            return 'deleted';
+        }
 
         // 해당 부서의 DB 정보 조회
         $dbDept = $this->findDepartmentByGuid($dbDeletedDepts, $guid);
@@ -226,44 +299,246 @@ final class OuSyncService
 
         $tmpOuDn = $this->config->get('ldap.tmp_departments_ou');
 
-        // 하위 항목 확인
-        $hasChildren = $this->hasChildren($dn);
-
-        if ($hasChildren) {
-            // 하위 항목이 있으면 tmp로 이동
-            $newParentDn = $tmpOuDn;
-            $newRdn = $this->generateTmpRdn($dn, $dbDept['id']);
-
-            if ($this->ldapAdapter->moveEntry($dn, $newParentDn, $newRdn)) {
-                return 'moved_to_tmp';
+        if ($this->isAlreadyInTmp($dn, (string)$tmpOuDn)) {
+            if (empty($dbDept['tmp_moved_at'])) {
+                $this->departmentRepository->markTmpMoved((int)$dbDept['id']);
             }
-        } else {
-            // 하위 항목이 없으면 완전 삭제
-            if ($this->ldapAdapter->deleteEntry($dn)) {
-                return 'deleted';
-            }
+            return 'moved_to_tmp';
+        }
+
+        // Keep remaining children and users, then delete the department OU.
+        if (!$this->relocateChildDepartmentsToTmp($dn)) {
+            return 'errors';
+        }
+
+        if (!$this->relocateUsersToTmp($dn)) {
+            return 'errors';
+        }
+
+        if ($this->ldapAdapter->deleteEntry($dn)) {
+            return 'deleted';
         }
 
         return 'errors';
     }
 
     /**
-     * 부서에 하위 항목이 있는지 확인
+     * Move remaining child departments into the tmp departments OU.
      */
-    private function hasChildren(string $dn): bool
+    private function relocateChildDepartmentsToTmp(string $dn): bool
     {
-        // 간단한 확인: OU 검색으로 하위 OU가 있는지 확인
-        $ous = $this->ldapAdapter->searchOuBasic($dn);
-        return count($ous) > 0;
+        $tmpOuDn = (string)$this->config->get('ldap.tmp_departments_ou');
+        if ($tmpOuDn === '') {
+            return false;
+        }
+
+        foreach ($this->findDirectChildOus($dn) as $childOu) {
+            $childDn = (string)($childOu['dn'] ?? '');
+            if ($childDn === '') {
+                continue;
+            }
+
+            $newRdn = $this->extractRdn($childDn);
+            if (!$this->ldapAdapter->moveEntry($childDn, $tmpOuDn, $newRdn)) {
+                $this->logger->error('Failed to move child department to tmp', [
+                    'dn' => $childDn,
+                    'tmp_ou' => $tmpOuDn,
+                ]);
+                return false;
+            }
+
+            $newChildDn = $newRdn . ',' . $tmpOuDn;
+            $this->rewriteStoredDns($childDn, $newChildDn);
+            $this->refreshAdDnsUnder($newChildDn);
+            $this->markDepartmentTreeTmpMoved($newChildDn);
+            $this->logger->info('Child department moved to tmp', [
+                'oldDn' => $childDn,
+                'newDn' => $newChildDn,
+            ]);
+        }
+
+        return true;
     }
 
     /**
-     * tmp OU용 RDN 생성
+     * Move remaining users in the department into the tmp users OU.
      */
-    private function generateTmpRdn(string $originalDn, int $departmentId): string
+    private function relocateUsersToTmp(string $dn): bool
+    {
+        $tmpOuDn = (string)$this->config->get('ldap.tmp_users_ou');
+        if ($tmpOuDn === '') {
+            return false;
+        }
+
+        foreach ($this->ldapAdapter->searchUsersBasic($dn) as $user) {
+            $userDn = (string)($user['dn'] ?? '');
+            if ($userDn === '' || $this->isAlreadyInTmp($userDn, $tmpOuDn)) {
+                continue;
+            }
+
+            $guid = (string)($user['objectGUID'] ?? '');
+            $dbUser = $guid !== '' ? $this->employeeRepository->findByGuid($guid) : null;
+            $newRdn = $this->generateTmpUserRdn($userDn, $dbUser['id'] ?? null);
+            if (!$this->ldapAdapter->moveEntry($userDn, $tmpOuDn, $newRdn)) {
+                $this->logger->error('Failed to move department user to tmp', [
+                    'dn' => $userDn,
+                    'tmp_ou' => $tmpOuDn,
+                ]);
+                return false;
+            }
+
+            $newUserDn = $newRdn . ',' . $tmpOuDn;
+            if ($dbUser) {
+                $this->employeeRepository->updateAdInfo((int)$dbUser['id'], $newUserDn, $guid);
+                $this->employeeRepository->markTmpMoved((int)$dbUser['id']);
+            }
+
+            $this->logger->info('Department user moved to tmp', [
+                'oldDn' => $userDn,
+                'newDn' => $newUserDn,
+            ]);
+        }
+
+        return true;
+    }
+
+    /**
+     * Direct child OUs only. searchOuBasic is subtree-scoped and includes the base OU.
+     */
+    private function findDirectChildOus(string $dn): array
+    {
+        $children = [];
+        foreach ($this->ldapAdapter->searchOuBasic($dn) as $ou) {
+            $ouDn = (string)($ou['dn'] ?? '');
+            if ($ouDn === '' || strcasecmp($ouDn, $dn) === 0) {
+                continue;
+            }
+
+            if (strcasecmp($this->extractParentDn($ouDn), $dn) === 0) {
+                $children[] = $ou;
+            }
+        }
+
+        return $children;
+    }
+
+    private function markDepartmentTreeTmpMoved(string $dn): void
+    {
+        foreach ($this->ldapAdapter->searchOuBasic($dn) as $ou) {
+            $guid = (string)($ou['objectGUID'] ?? '');
+            if ($guid === '') {
+                continue;
+            }
+
+            $dept = $this->departmentRepository->findByGuid($guid);
+            if ($dept && empty($dept['tmp_moved_at'])) {
+                $this->departmentRepository->markTmpMoved((int)$dept['id']);
+            }
+        }
+
+        foreach ($this->ldapAdapter->searchUsersBasic($dn) as $user) {
+            $guid = (string)($user['objectGUID'] ?? '');
+            if ($guid === '') {
+                continue;
+            }
+
+            $employee = $this->employeeRepository->findByGuid($guid);
+            if ($employee && empty($employee['tmp_moved_at'])) {
+                $this->employeeRepository->markTmpMoved((int)$employee['id']);
+            }
+        }
+    }
+
+    /**
+     * Rewrite stored department and user DNs after an OU DN change.
+     */
+    private function rewriteStoredDns(string $oldDn, string $newDn): void
+    {
+        if ($oldDn === '' || $newDn === '' || strcasecmp($oldDn, $newDn) === 0) {
+            return;
+        }
+
+        foreach ($this->departmentRepository->fetchAllDepartments() as $dept) {
+            $currentDn = (string)($dept['ad_dn'] ?? '');
+            $rewritten = $this->replaceDnSuffix($currentDn, $oldDn, $newDn);
+            $guid = (string)($dept['ad_object_guid'] ?? '');
+            if ($rewritten !== null && $guid !== '') {
+                $this->departmentRepository->updateAdInfo((int)$dept['id'], $rewritten, $guid);
+            }
+        }
+
+        foreach ($this->employeeRepository->fetchAllEmployees() as $employee) {
+            $currentDn = (string)($employee['ad_dn'] ?? '');
+            $rewritten = $this->replaceDnSuffix($currentDn, $oldDn, $newDn);
+            $guid = (string)($employee['ad_object_guid'] ?? '');
+            if ($rewritten !== null && $guid !== '') {
+                $this->employeeRepository->updateAdInfo((int)$employee['id'], $rewritten, $guid);
+            }
+        }
+    }
+
+    /**
+     * Refresh DB DNs from the directory after LDAP has updated a subtree.
+     */
+    private function refreshAdDnsUnder(string $baseDn): void
+    {
+        foreach ($this->ldapAdapter->searchOuBasic($baseDn) as $ou) {
+            $guid = (string)($ou['objectGUID'] ?? '');
+            $dn = (string)($ou['dn'] ?? '');
+            if ($guid === '' || $dn === '') {
+                continue;
+            }
+
+            $dept = $this->departmentRepository->findByGuid($guid);
+            if ($dept) {
+                $this->departmentRepository->updateAdInfo((int)$dept['id'], $dn, $guid);
+            }
+        }
+
+        foreach ($this->ldapAdapter->searchUsersBasic($baseDn) as $user) {
+            $guid = (string)($user['objectGUID'] ?? '');
+            $dn = (string)($user['dn'] ?? '');
+            if ($guid === '' || $dn === '') {
+                continue;
+            }
+
+            $employee = $this->employeeRepository->findByGuid($guid);
+            if ($employee) {
+                $this->employeeRepository->updateAdInfo((int)$employee['id'], $dn, $guid);
+            }
+        }
+    }
+
+    private function replaceDnSuffix(string $dn, string $oldSuffix, string $newSuffix): ?string
+    {
+        if ($dn === '' || $oldSuffix === '') {
+            return null;
+        }
+
+        if (strcasecmp($dn, $oldSuffix) === 0) {
+            return $newSuffix;
+        }
+
+        $oldTail = ',' . $oldSuffix;
+        if (strlen($dn) > strlen($oldTail) && strcasecmp(substr($dn, -strlen($oldTail)), $oldTail) === 0) {
+            return substr($dn, 0, -strlen($oldSuffix)) . $newSuffix;
+        }
+
+        return null;
+    }
+
+    /**
+     * tmp OU용 사용자 RDN 생성
+     */
+    private function generateTmpUserRdn(string $originalDn, mixed $userId): string
     {
         $timestamp = date('Ymd_His');
-        return "OU=DELETED_{$departmentId}_{$timestamp}";
+        if ($userId !== null && $userId !== '') {
+            return "CN=DELETED_{$userId}_{$timestamp}";
+        }
+
+        $fallback = preg_replace('/[^A-Za-z0-9]/', '', $this->extractRdn($originalDn)) ?: 'USER';
+        return "CN=DELETED_{$fallback}_{$timestamp}";
     }
 
     /**
@@ -273,6 +548,20 @@ final class OuSyncService
     {
         $parts = explode(',', $dn, 2);
         return $parts[0];
+    }
+
+    /**
+     * 부모 DN 추출
+     */
+    private function extractParentDn(string $dn): string
+    {
+        $parts = explode(',', $dn, 2);
+        return $parts[1] ?? '';
+    }
+
+    private function isAlreadyInTmp(string $dn, string $tmpOuDn): bool
+    {
+        return $tmpOuDn !== '' && (strcasecmp($dn, $tmpOuDn) === 0 || str_ends_with(strtolower($dn), ',' . strtolower($tmpOuDn)));
     }
 
     /**

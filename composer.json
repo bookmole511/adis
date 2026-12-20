@@ -11,16 +11,27 @@
         "monolog/monolog": "^3.0",
         "vlucas/phpdotenv": "^5.5"
     },
+    "require-dev": {
+        "phpstan/phpstan": "^2.0",
+        "phpunit/phpunit": "^11.5"
+    },
     "autoload": {
         "psr-4": {
             "Adis\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Adis\\Tests\\": "tests/"
         }
     },
     "scripts": {
         "sync": "php cli/sync.php",
         "sync:mock": "php cli/sync.php --mock",
         "sync:consistency": "php cli/sync.php --consistency",
-        "test": "php cli/test_sync.php"
+        "test": "phpunit",
+        "test:sync": "php cli/test_sync.php",
+        "analyse": "phpstan analyse"
     },
     "config": {
         "optimize-autoloader": true,

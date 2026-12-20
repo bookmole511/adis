@@ -27,6 +27,16 @@ interface LdapAdapterInterface
     public function fetchDnByGuid(string $guid): ?string;
 
     /**
+     * sAMAccountName으로 사용자 DN 조회
+     */
+    public function fetchUserDnBySamAccountName(string $samAccountName): ?string;
+
+    /**
+     * DN으로 항목 속성 조회
+     */
+    public function fetchEntry(string $dn, array $attributes = []): ?array;
+
+    /**
      * OU 검색 (기본 모드용 최소 조회)
      */
     public function searchOuBasic(string $baseDn, array $attributes = []): array;

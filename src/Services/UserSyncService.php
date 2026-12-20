@@ -10,6 +10,7 @@ use Adis\Repositories\DepartmentRepository;
 use Adis\Core\Config;
 use Adis\Core\Logger;
 use Adis\Utils\BatchProcessor;
+use Adis\Utils\DnHelper;
 use Adis\Utils\MemoryMonitor;
 
 final class UserSyncService
@@ -39,6 +40,8 @@ final class UserSyncService
             'failed' => 0,
             'errors' => [],
         ];
+
+        $this->ensureSyncHistoryAvailability();
 
         // 배치 처리로 생성/업데이트
         $this->batchProcessor->processInChunks($dbUsers, function($chunk) use (&$results, $adUsers) {
@@ -88,6 +91,9 @@ final class UserSyncService
             'failed' => 0,
             'errors' => [],
         ];
+
+        $this->memoryMonitor->getCurrentUsage();
+        $this->ensureSyncHistoryAvailability();
 
         $pageSize = max(1, $pageSize);
         $total = $this->employeeRepository->countActiveEmployees();
@@ -154,10 +160,20 @@ final class UserSyncService
         }
 
         $dn = $this->buildUserDn($user, $departmentDn);
-        $guid = $user['ad_object_guid'] ?? '';
-        $existingUser = $this->resolveExistingUser($adUsers, $guid);
+        $guid = (string)($user['ad_object_guid'] ?? '');
+        $existingUser = $this->resolveExistingUser($adUsers, $user, $dn);
 
         if ($existingUser) {
+            $guid = (string)($existingUser['objectGUID'] ?? $guid);
+            if ($guid === '' && !empty($existingUser['dn'])) {
+                $guid = (string)($this->ldapAdapter->fetchGuidByDn((string)$existingUser['dn']) ?? '');
+            }
+
+            // Link an existing AD user before deciding whether attributes need an update.
+            if ($guid !== '' && (string)($user['ad_object_guid'] ?? '') !== $guid) {
+                $this->updateUserAdInfo($user['id'], (string)($existingUser['dn'] ?? $dn), $guid);
+            }
+
             // 기존 사용자 업데이트
             if ($this->needsUpdate($user, $existingUser, $dn)) {
                 if ($this->updateUser($dn, $user, $existingUser)) {
@@ -183,26 +199,64 @@ final class UserSyncService
         return 'unchanged';
     }
 
-    private function resolveExistingUser(array $adUsers, string $guid): ?array
+    private function resolveExistingUser(array $adUsers, array $user, string $expectedDn): ?array
     {
-        if ($guid === '') {
+        $guid = (string)($user['ad_object_guid'] ?? '');
+        if ($guid !== '') {
+            $existingUser = $this->findUserByGuid($adUsers, $guid);
+            if ($existingUser !== null) {
+                return $existingUser;
+            }
+
+            $dn = $this->ldapAdapter->fetchDnByGuid($guid);
+            if ($dn !== null) {
+                return $this->loadUserEntry($dn, $guid);
+            }
+        }
+
+        foreach ([$expectedDn, (string)($user['ad_dn'] ?? '')] as $candidateDn) {
+            if ($candidateDn === '') {
+                continue;
+            }
+
+            $entry = $this->loadUserEntry($candidateDn);
+            if ($entry !== null) {
+                return $entry;
+            }
+        }
+
+        $samAccountName = (string)($user['employee_id'] ?? '');
+        $dnBySam = $this->ldapAdapter->fetchUserDnBySamAccountName($samAccountName);
+        if ($dnBySam !== null) {
+            return $this->loadUserEntry($dnBySam);
+        }
+
+        return null;
+    }
+
+    private function loadUserEntry(string $dn, string $guid = ''): ?array
+    {
+        $entry = $this->ldapAdapter->fetchEntry($dn, [
+            'objectGUID',
+            'mail',
+            'displayName',
+            'department',
+            'title',
+            'userPrincipalName',
+            'cn',
+            'samAccountName',
+        ]);
+
+        if ($entry === null) {
             return null;
         }
 
-        $existingUser = $this->findUserByGuid($adUsers, $guid);
-        if ($existingUser !== null) {
-            return $existingUser;
+        $entry['dn'] = $entry['dn'] ?? $dn;
+        if (empty($entry['objectGUID'])) {
+            $entry['objectGUID'] = $guid !== '' ? $guid : $this->ldapAdapter->fetchGuidByDn($dn);
         }
 
-        $dn = $this->ldapAdapter->fetchDnByGuid($guid);
-        if ($dn === null) {
-            return null;
-        }
-
-        return [
-            'dn' => $dn,
-            'objectGUID' => $guid,
-        ];
+        return $entry;
     }
 
     /**
@@ -212,10 +266,11 @@ final class UserSyncService
     {
         $password = $this->generatePassword($user);
 
+        $mail = $this->resolveMailAddress($user);
         $attributes = [
             'samAccountName' => $user['employee_id'],
-            'userPrincipalName' => $user['email'],
-            'mail' => $user['email'],
+            'userPrincipalName' => $mail,
+            'mail' => $mail,
             'displayName' => $user['name'],
             'department' => $user['department_name'] ?? '',
             'title' => $user['position'] ?? '',
@@ -232,22 +287,32 @@ final class UserSyncService
     {
         $oldDn = $existingUser['dn'];
 
-        if ($newDn === $oldDn) {
-            // DN 변경 없음 - 속성만 업데이트
-            $attributes = [
-                'userPrincipalName' => $user['email'],
-                'mail' => $user['email'],
-                'displayName' => $user['name'],
-                'department' => $user['department_name'] ?? '',
-                'title' => $user['position'] ?? '',
-            ];
-            return $this->ldapAdapter->updateEntry($oldDn, $attributes);
-        } else {
-            // DN 변경 - 이동 처리
-            $newParentDn = $this->extractParentDn($newDn);
-            $newRdn = $this->extractRdn($newDn);
-            return $this->ldapAdapter->moveEntry($oldDn, $newParentDn, $newRdn);
+        $mail = $this->resolveMailAddress($user);
+        $attributes = [
+            'userPrincipalName' => $mail,
+            'mail' => $mail,
+            'displayName' => $user['name'],
+            'department' => $user['department_name'] ?? '',
+            'title' => $user['position'] ?? '',
+        ];
+
+        $expectedSam = (string)($user['employee_id'] ?? '');
+        $currentSam = (string)($existingUser['samAccountName'] ?? $existingUser['samaccountname'] ?? '');
+        if ($expectedSam !== '' && strcasecmp($currentSam, $expectedSam) !== 0) {
+            $attributes['samAccountName'] = $expectedSam;
         }
+
+        if ($newDn === $oldDn) {
+            return $this->ldapAdapter->updateEntry($oldDn, $attributes);
+        }
+
+        $newParentDn = $this->extractParentDn($newDn);
+        $newRdn = $this->extractRdn($newDn);
+        if (!$this->ldapAdapter->moveEntry($oldDn, $newParentDn, $newRdn)) {
+            return false;
+        }
+
+        return $this->ldapAdapter->updateEntry($newDn, $attributes);
     }
 
     /**
@@ -339,6 +404,13 @@ final class UserSyncService
 
         $tmpOuDn = $this->config->get('ldap.tmp_users_ou');
 
+        if ($this->isAlreadyInTmp($dn, (string)$tmpOuDn)) {
+            if (empty($dbUser['tmp_moved_at'])) {
+                $this->employeeRepository->markTmpMoved((int)$dbUser['id']);
+            }
+            return 'moved_to_tmp';
+        }
+
         // 부서가 여전히 존재하는지 확인
         $departmentExists = $this->departmentExists($dbUser['department_id']);
 
@@ -348,6 +420,7 @@ final class UserSyncService
             $newRdn = $this->generateTmpRdn($dn, $dbUser['id']);
 
             if ($this->ldapAdapter->moveEntry($dn, $newParentDn, $newRdn)) {
+                $this->employeeRepository->markTmpMoved((int)$dbUser['id']);
                 $this->recordUserHistory($dbUser, 'moved_to_tmp', $guid, $dn, $newRdn . ',' . $newParentDn);
                 return 'moved_to_tmp';
             }
@@ -385,7 +458,21 @@ final class UserSyncService
      */
     private function buildUserDn(array $user, string $departmentDn): string
     {
-        return "CN={$user['name']},{$departmentDn}";
+        $cn = DnHelper::escapeRdnValue((string)($user['employee_id'] ?? ''));
+        return "CN={$cn},{$departmentDn}";
+    }
+
+    private function resolveMailAddress(array $user): string
+    {
+        $email = trim((string)($user['email'] ?? ''));
+        if ($email !== '') {
+            return $email;
+        }
+
+        $employeeId = trim((string)($user['employee_id'] ?? 'user'));
+        $domain = DnHelper::domainFromBaseDn((string)$this->config->get('ldap.base_dn', 'DC=company,DC=local'));
+
+        return $employeeId . '@' . $domain;
     }
 
     /**
@@ -402,19 +489,30 @@ final class UserSyncService
      */
     private function generatePassword(array $user): string
     {
-        $prefix = $this->config->get('password.prefix');
-        $suffix = $this->config->get('password.suffix');
-        $length = $this->config->get('password.length');
+        $length = max(12, (int)$this->config->get('password.length', 12));
+        $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+        $lower = 'abcdefghijkmnopqrstuvwxyz';
+        $digits = '23456789';
+        $special = '!@#$%^&*';
+        $alphabet = $upper . $lower . $digits . $special;
 
-        // 기본 패스워드 생성 로직
-        $basePassword = $prefix . $user['employee_id'] . $suffix;
+        $chars = [
+            $upper[random_int(0, strlen($upper) - 1)],
+            $lower[random_int(0, strlen($lower) - 1)],
+            $digits[random_int(0, strlen($digits) - 1)],
+            $special[random_int(0, strlen($special) - 1)],
+        ];
 
-        // 길이 맞추기
-        if (strlen($basePassword) < $length) {
-            $basePassword .= str_repeat('0', $length - strlen($basePassword));
+        for ($i = count($chars); $i < $length; $i++) {
+            $chars[] = $alphabet[random_int(0, strlen($alphabet) - 1)];
         }
 
-        return substr($basePassword, 0, $length);
+        for ($i = count($chars) - 1; $i > 0; $i--) {
+            $j = random_int(0, $i);
+            [$chars[$i], $chars[$j]] = [$chars[$j], $chars[$i]];
+        }
+
+        return implode('', $chars);
     }
 
     /**
@@ -431,7 +529,8 @@ final class UserSyncService
     private function findUserByGuid(array $users, string $guid): ?array
     {
         foreach ($users as $user) {
-            if (($user['objectGUID'] ?? $user['ad_object_guid'] ?? '') === $guid) {
+            $candidate = (string)($user['objectGUID'] ?? $user['ad_object_guid'] ?? '');
+            if ($candidate !== '' && strcasecmp($candidate, $guid) === 0) {
                 return $user;
             }
         }
@@ -451,16 +550,22 @@ final class UserSyncService
         }
 
         // 속성 변경 확인
+        $mail = $this->resolveMailAddress($dbUser);
         $checks = [
-            'userPrincipalName' => $dbUser['email'],
-            'mail' => $dbUser['email'],
+            'userPrincipalName' => $mail,
+            'mail' => $mail,
             'displayName' => $dbUser['name'],
             'department' => $dbUser['department_name'] ?? '',
             'title' => $dbUser['position'] ?? '',
+            'samAccountName' => $dbUser['employee_id'] ?? '',
         ];
 
         foreach ($checks as $attr => $expectedValue) {
-            if (array_key_exists($attr, $adUser) && $adUser[$attr] !== $expectedValue) {
+            $actualValue = $adUser[$attr] ?? '';
+            if (is_array($actualValue)) {
+                $actualValue = $actualValue[0] ?? '';
+            }
+            if ((string)$actualValue !== (string)$expectedValue) {
                 return true;
             }
         }
@@ -474,6 +579,17 @@ final class UserSyncService
     private function updateUserAdInfo(int $id, string $dn, string $guid): void
     {
         $this->employeeRepository->updateAdInfo($id, $dn, $guid);
+    }
+
+    private function ensureSyncHistoryAvailability(): void
+    {
+        if ($this->employeeRepository->syncHistoryTableAvailable()) {
+            $this->syncHistoryAvailable = true;
+            return;
+        }
+
+        $this->syncHistoryAvailable = false;
+        $this->logger->error('employee_sync_histories table is missing; user sync history will not be recorded. Add the table from the README schema.');
     }
 
     private function recordUserHistory(array $user, string $action, string $guid, ?string $oldDn, ?string $newDn): void
@@ -498,7 +614,7 @@ final class UserSyncService
             ]);
         } catch (\Throwable $e) {
             $this->syncHistoryAvailable = false;
-            $this->logger->warning('Failed to record user sync history', [
+            $this->logger->error('Failed to record user sync history', [
                 'employee_id' => $user['id'] ?? null,
                 'action' => $action,
                 'error' => $e->getMessage(),
@@ -522,5 +638,10 @@ final class UserSyncService
     {
         $parts = explode(',', $dn, 2);
         return $parts[1];
+    }
+
+    private function isAlreadyInTmp(string $dn, string $tmpOuDn): bool
+    {
+        return $tmpOuDn !== '' && (strcasecmp($dn, $tmpOuDn) === 0 || str_ends_with(strtolower($dn), ',' . strtolower($tmpOuDn)));
     }
 }

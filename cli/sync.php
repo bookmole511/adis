@@ -9,17 +9,19 @@ $options = getopt('', ['mock', 'consistency', 'help']);
 
 if (isset($options['help'])) {
     echo "ADIS - Active Directory Information Synchronization System\n\n";
-    echo "Usage: php sync.php [options]\n\n";
+    echo "Usage: php cli/sync.php [options]\n\n";
     echo "Options:\n";
     echo "  --mock         Use mock LDAP adapter for testing\n";
     echo "  --consistency  Run in consistency mode (compares AD and DB)\n";
     echo "  --help         Show this help message\n\n";
     echo "Examples:\n";
-    echo "  php sync.php                           # Normal sync\n";
-    echo "  php sync.php --mock                    # Test sync with mock adapter\n";
-    echo "  php sync.php --consistency            # Consistency check sync\n";
+    echo "  php cli/sync.php                           # Normal sync\n";
+    echo "  php cli/sync.php --mock                    # Test sync with mock adapter\n";
+    echo "  php cli/sync.php --consistency            # Consistency check sync\n";
     exit(0);
 }
+
+$logger = null;
 
 try {
     // 의존성 주입
@@ -103,17 +105,29 @@ try {
         echo "  Tmp users deleted: {$results['cleanup']['tmp_users_deleted']}\n\n";
     }
 
+    if (isset($results['changes']['users']) && is_array($results['changes']['users'])) {
+        echo "Consistency user changes:\n";
+        echo "  Create: " . count($results['changes']['users']['create'] ?? []) . "\n";
+        echo "  Update: " . count($results['changes']['users']['update'] ?? []) . "\n\n";
+    }
+
     if (isset($results['ad_data'])) {
         echo "AD Data:\n";
         echo "  Departments: {$results['ad_data']['departments']}\n";
-        echo "  Users: {$results['ad_data']['users']}\n\n";
+        echo "  Users: {$results['ad_data']['users']}\n";
+        if (isset($results['ad_data']['ad_only_users'])) {
+            echo "  AD-only users: {$results['ad_data']['ad_only_users']}\n";
+        }
+        echo "\n";
     }
 
     $exitCode = 0;
 
 } catch (Exception $e) {
     echo "\nERROR: " . $e->getMessage() . "\n";
-    $logger->error('Sync failed', ['error' => $e->getMessage()]);
+    if ($logger instanceof Adis\Core\Logger) {
+        $logger->error('Sync failed', ['error' => $e->getMessage()]);
+    }
     $exitCode = 1;
 } finally {
     // 연결 해제
@@ -123,20 +137,3 @@ try {
 }
 
 exit($exitCode);
-
-function formatList(array $items, int $limit = 20): string
-{
-    if ($items === []) {
-        return '-';
-    }
-
-    $visibleItems = array_slice($items, 0, $limit);
-    $formatted = implode(', ', $visibleItems);
-    $remaining = count($items) - count($visibleItems);
-
-    if ($remaining > 0) {
-        $formatted .= " ... +{$remaining} more";
-    }
-
-    return $formatted;
-}

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Adis\Repositories;
 
 use Adis\Core\Database;
+use Adis\Utils\GuidHelper;
 use PDO;
 
 final class EmployeeRepository
@@ -29,7 +30,7 @@ final class EmployeeRepository
                 e.department_id,
                 e.position,
                 e.ad_dn,
-                LOWER(HEX(e.ad_object_guid)) AS ad_object_guid,
+                e.ad_object_guid,
                 e.status,
                 e.created_at,
                 e.updated_at,
@@ -42,7 +43,7 @@ final class EmployeeRepository
         ");
 
         $stmt->execute();
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $this->hydrateRows($stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
     public function countActiveEmployees(): int
@@ -76,7 +77,7 @@ final class EmployeeRepository
                 e.department_id,
                 e.position,
                 e.ad_dn,
-                LOWER(HEX(e.ad_object_guid)) AS ad_object_guid,
+                e.ad_object_guid,
                 e.status,
                 e.created_at,
                 e.updated_at,
@@ -92,18 +93,23 @@ final class EmployeeRepository
         $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
         $stmt->execute();
 
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $this->hydrateRows($stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
     public function existsActiveGuid(string $guid): bool
     {
+        $storedGuid = GuidHelper::toDatabaseHex($guid);
+        if ($storedGuid === null) {
+            return false;
+        }
+
         $stmt = $this->database->getConnection()->prepare("
             SELECT 1
             FROM employees
             WHERE status = 'active' AND ad_object_guid = UNHEX(?)
             LIMIT 1
         ");
-        $stmt->execute([$guid]);
+        $stmt->execute([$storedGuid]);
         return (bool)$stmt->fetchColumn();
     }
 
@@ -123,8 +129,9 @@ final class EmployeeRepository
                 e.department_id,
                 e.position,
                 e.ad_dn,
-                LOWER(HEX(e.ad_object_guid)) AS ad_object_guid,
+                e.ad_object_guid,
                 e.status,
+                e.tmp_moved_at,
                 e.created_at,
                 e.updated_at,
                 d.name as department_name,
@@ -137,7 +144,7 @@ final class EmployeeRepository
         $stmt->execute([$id]);
         $result = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        return $result ?: null;
+        return $result ? $this->hydrateRow($result) : null;
     }
 
     /**
@@ -145,6 +152,11 @@ final class EmployeeRepository
      */
     public function findByGuid(string $guid): ?array
     {
+        $storedGuid = GuidHelper::toDatabaseHex($guid);
+        if ($storedGuid === null) {
+            return null;
+        }
+
         $pdo = $this->database->getConnection();
 
         $stmt = $pdo->prepare("
@@ -156,8 +168,9 @@ final class EmployeeRepository
                 e.department_id,
                 e.position,
                 e.ad_dn,
-                LOWER(HEX(e.ad_object_guid)) AS ad_object_guid,
+                e.ad_object_guid,
                 e.status,
+                e.tmp_moved_at,
                 e.created_at,
                 e.updated_at,
                 d.name as department_name,
@@ -167,10 +180,10 @@ final class EmployeeRepository
             WHERE e.ad_object_guid = UNHEX(?)
         ");
 
-        $stmt->execute([$guid]);
+        $stmt->execute([$storedGuid]);
         $result = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        return $result ?: null;
+        return $result ? $this->hydrateRow($result) : null;
     }
 
     /**
@@ -189,8 +202,9 @@ final class EmployeeRepository
                 e.department_id,
                 e.position,
                 e.ad_dn,
-                LOWER(HEX(e.ad_object_guid)) AS ad_object_guid,
+                e.ad_object_guid,
                 e.status,
+                e.tmp_moved_at,
                 e.created_at,
                 e.updated_at,
                 d.name as department_name,
@@ -201,7 +215,7 @@ final class EmployeeRepository
         ");
 
         $stmt->execute();
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $this->hydrateRows($stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
     /**
@@ -209,6 +223,11 @@ final class EmployeeRepository
      */
     public function updateAdInfo(int $id, string $adDn, string $adGuid): bool
     {
+        $storedGuid = GuidHelper::toDatabaseHex($adGuid);
+        if ($storedGuid === null) {
+            return false;
+        }
+
         $pdo = $this->database->getConnection();
 
         $stmt = $pdo->prepare("
@@ -217,7 +236,7 @@ final class EmployeeRepository
             WHERE id = ?
         ");
 
-        return $stmt->execute([$adDn, $adGuid, $id]);
+        return $stmt->execute([$adDn, $storedGuid, $id]);
     }
 
     /**
@@ -234,6 +253,27 @@ final class EmployeeRepository
         ");
 
         return $stmt->execute([$status, $id]);
+    }
+
+    public function markTmpMoved(int $id): bool
+    {
+        $stmt = $this->database->getConnection()->prepare("
+            UPDATE employees
+            SET tmp_moved_at = NOW(), updated_at = NOW()
+            WHERE id = ?
+        ");
+
+        return $stmt->execute([$id]);
+    }
+
+    public function syncHistoryTableAvailable(): bool
+    {
+        try {
+            $this->database->getConnection()->query('SELECT 1 FROM employee_sync_histories LIMIT 1');
+            return true;
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     public function recordSyncHistory(array $data): bool
@@ -260,7 +300,7 @@ final class EmployeeRepository
             $data['employee_id'] ?? null,
             $data['employee_no'] ?? null,
             $data['action'] ?? '',
-            $data['ad_object_guid'] ?? '',
+            GuidHelper::toDatabaseHex($data['ad_object_guid'] ?? null) ?? '',
             $data['old_dn'] ?? null,
             $data['new_dn'] ?? null,
             json_encode($data['details'] ?? [], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
@@ -283,7 +323,7 @@ final class EmployeeRepository
                 e.department_id,
                 e.position,
                 e.ad_dn,
-                LOWER(HEX(e.ad_object_guid)) AS ad_object_guid,
+                e.ad_object_guid,
                 e.status,
                 e.created_at,
                 e.updated_at,
@@ -295,7 +335,7 @@ final class EmployeeRepository
         ");
 
         $stmt->execute();
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $this->hydrateRows($stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
     /**
@@ -324,6 +364,17 @@ final class EmployeeRepository
         ");
 
         $stmt->execute([$departmentId]);
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        return $this->hydrateRows($stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    private function hydrateRows(array $rows): array
+    {
+        return array_map(fn (array $row): array => $this->hydrateRow($row), $rows);
+    }
+
+    private function hydrateRow(array $row): array
+    {
+        $row['ad_object_guid'] = GuidHelper::fromDatabase($row['ad_object_guid'] ?? null);
+        return $row;
     }
 }

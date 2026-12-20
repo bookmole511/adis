@@ -1,0 +1,58 @@
+[
+    {
+        "id": 1,
+        "employee_id": "EMP001",
+        "name": "홍길동",
+        "email": "hong@example.com",
+        "position": "부장",
+        "department_id": 2,
+        "is_active": true,
+        "status": "active",
+        "ad_object_guid": "97aeedcb25251a3869db4e668dc222af",
+        "ad_dn": "CN=홍길동,OU=개발부,OU=총괄,DC=company,DC=local",
+        "created_at": "2026-12-20 05:08:32",
+        "updated_at": "2026-12-20 05:08:39"
+    },
+    {
+        "id": 2,
+        "employee_id": "EMP002",
+        "name": "김철수",
+        "email": "kim@example.com",
+        "position": "대리",
+        "department_id": 4,
+        "is_active": true,
+        "status": "active",
+        "ad_object_guid": "5588bb8836a701727d57df0fb43a7cc0",
+        "ad_dn": "CN=김철수,OU=프론트엔드팀,OU=개발부,OU=총괄,DC=company,DC=local",
+        "created_at": "2026-12-20 05:08:32",
+        "updated_at": "2026-12-20 05:08:39"
+    },
+    {
+        "id": 3,
+        "employee_id": "EMP003",
+        "name": "이영희",
+        "email": "lee@example.com",
+        "position": "사원",
+        "department_id": 5,
+        "is_active": true,
+        "status": "active",
+        "ad_object_guid": "5225ff1ed3058cb6d3cbd8b4477fd8f7",
+        "ad_dn": "CN=이영희,OU=백엔드팀,OU=개발부,OU=총괄,DC=company,DC=local",
+        "created_at": "2026-12-20 05:08:32",
+        "updated_at": "2026-12-20 05:08:39"
+    },
+    {
+        "id": 4,
+        "employee_id": "EMP004",
+        "name": "박민수",
+        "email": "park@example.com",
+        "position": "과장",
+        "department_id": 3,
+        "is_active": true,
+        "status": "active",
+        "ad_object_guid": "4a7e27b2ef3bfd602c6d2b0281a6c974",
+        "ad_dn": "CN=박민수,OU=인사부,OU=총괄,DC=company,DC=local",
+        "created_at": "2026-12-20 05:08:32",
+        "updated_at": "2026-12-20 05:08:39"
+    }
+]

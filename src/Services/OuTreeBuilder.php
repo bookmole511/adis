@@ -18,6 +18,14 @@ final class OuTreeBuilder
      */
     public function build(array $departments): array
     {
+        $cycleErrors = $this->detectParentCycles($departments);
+        if ($cycleErrors !== []) {
+            foreach ($cycleErrors as $error) {
+                $this->logger->error($error);
+            }
+            throw new \RuntimeException(implode('; ', $cycleErrors));
+        }
+
         $tree = [];
         $lookup = [];
 
@@ -48,6 +56,14 @@ final class OuTreeBuilder
         unset($dept);
 
         $this->assignDns($tree, $this->baseDn);
+
+        $treeErrors = $this->validateTree($tree);
+        if ($treeErrors !== []) {
+            foreach ($treeErrors as $error) {
+                $this->logger->error($error);
+            }
+            throw new \RuntimeException('Department tree is invalid: ' . implode('; ', $treeErrors));
+        }
 
         $this->logger->info('Department tree built', [
             'total_departments' => count($departments),
@@ -80,12 +96,22 @@ final class OuTreeBuilder
 
         $path = [];
         $currentId = $departmentId;
+        $visited = [];
 
         while ($currentId !== null) {
             if (!isset($lookup[$currentId])) {
                 break;
             }
 
+            if (isset($visited[$currentId])) {
+                $this->logger->error('Circular reference detected while building department path', [
+                    'department_id' => $departmentId,
+                    'cycle_id' => $currentId,
+                ]);
+                break;
+            }
+
+            $visited[$currentId] = true;
             $dept = $lookup[$currentId];
             array_unshift($path, $dept);
             $currentId = $dept['parent_id'];
@@ -103,6 +129,49 @@ final class OuTreeBuilder
         $visited = [];
 
         $this->validateRecursive($tree, $errors, $visited);
+
+        return $errors;
+    }
+
+    /**
+     * Detect parent_id cycles such as A→B→A before DN assignment.
+     *
+     * @return list<string>
+     */
+    public function detectParentCycles(array $departments): array
+    {
+        $parents = [];
+        foreach ($departments as $dept) {
+            $id = (int)$dept['id'];
+            $parentId = $dept['parent_id'] ?? null;
+            $parents[$id] = ($parentId === null || $parentId === '') ? null : (int)$parentId;
+        }
+
+        $errors = [];
+        $reported = [];
+
+        foreach ($parents as $id => $parentId) {
+            $seen = [];
+            $current = $id;
+
+            while ($current !== null) {
+                if (isset($seen[$current])) {
+                    if (!isset($reported[$current])) {
+                        $errors[] = "Circular reference detected for department ID: {$current}";
+                        $reported[$current] = true;
+                    }
+                    break;
+                }
+
+                $seen[$current] = true;
+
+                if (!array_key_exists($current, $parents)) {
+                    break;
+                }
+
+                $current = $parents[$current];
+            }
+        }
 
         return $errors;
     }

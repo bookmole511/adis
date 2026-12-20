@@ -15,6 +15,11 @@ final class Logger
     public function __construct(Config $config, bool $consoleOutput = false)
     {
         $logConfig = $config->get('logging');
+        $logFile = (string)($logConfig['file'] ?? '');
+        $logDir = $logFile !== '' ? dirname($logFile) : '';
+        if ($logDir !== '' && $logDir !== '.' && !is_dir($logDir)) {
+            mkdir($logDir, 0775, true);
+        }
 
         $this->logger = new MonologLogger('ADIS');
 

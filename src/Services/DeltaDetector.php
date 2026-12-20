@@ -57,17 +57,23 @@ final class DeltaDetector
     {
         $changes = ['create' => [], 'update' => []];
         $adByGuid = $this->indexByGuid($adUsers, 'objectGUID');
+        $adBySam = $this->indexBySamAccountName($adUsers);
 
         foreach ($dbUsers as $dbUser) {
             $guid = $dbUser['ad_object_guid'] ?? null;
             $adUser = $guid ? ($adByGuid[$guid] ?? null) : null;
 
             if ($adUser === null) {
+                $sam = strtolower((string)($dbUser['employee_id'] ?? ''));
+                $adUser = $sam !== '' ? ($adBySam[$sam] ?? null) : null;
+            }
+
+            if ($adUser === null) {
                 $changes['create'][] = $dbUser;
                 continue;
             }
 
-            if ($this->needsUpdate($dbUser, $adUser)) {
+            if ($this->userNeedsUpdate($dbUser, $adUser)) {
                 $changes['update'][] = $dbUser;
             }
         }
@@ -125,6 +131,40 @@ final class DeltaDetector
     }
 
     /**
+     * Compare a DB employee with the matching AD user, including identity and hash.
+     */
+    public function userNeedsUpdate(array $dbUser, array $adUser): bool
+    {
+        if ($this->needsUpdate($dbUser, $adUser)) {
+            return true;
+        }
+
+        $checks = [
+            'displayName' => $dbUser['name'] ?? '',
+            'mail' => $dbUser['email'] ?? '',
+            'userPrincipalName' => $dbUser['email'] ?? '',
+            'department' => $dbUser['department_name'] ?? '',
+            'title' => $dbUser['position'] ?? '',
+            'samAccountName' => $dbUser['employee_id'] ?? '',
+        ];
+
+        foreach ($checks as $attr => $expectedValue) {
+            $actualValue = $adUser[$attr] ?? $adUser[strtolower($attr)] ?? '';
+            if (is_array($actualValue)) {
+                $actualValue = $actualValue[0] ?? '';
+            }
+            if ((string)$actualValue !== (string)$expectedValue) {
+                return true;
+            }
+        }
+
+        $dbHash = $this->computeDataHash($this->userHashPayload($dbUser));
+        $adHash = $this->computeDataHash($this->adUserHashPayload($adUser, $dbUser));
+
+        return $dbHash !== $adHash;
+    }
+
+    /**
      * Compute a stable hash for DB business data.
      */
     public function computeDataHash(array $row): string
@@ -165,5 +205,48 @@ final class DeltaDetector
         }
 
         return $indexed;
+    }
+
+    private function indexBySamAccountName(array $adUsers): array
+    {
+        $indexed = [];
+
+        foreach ($adUsers as $adUser) {
+            $sam = strtolower((string)($adUser['samAccountName'] ?? $adUser['samaccountname'] ?? ''));
+            if ($sam !== '') {
+                $indexed[$sam] = $adUser;
+            }
+        }
+
+        return $indexed;
+    }
+
+    private function userHashPayload(array $dbUser): array
+    {
+        return [
+            'employee_id' => $dbUser['employee_id'] ?? '',
+            'name' => $dbUser['name'] ?? '',
+            'email' => $dbUser['email'] ?? '',
+            'department_id' => $dbUser['department_id'] ?? '',
+            'department_name' => $dbUser['department_name'] ?? '',
+            'position' => $dbUser['position'] ?? '',
+        ];
+    }
+
+    private function adUserHashPayload(array $adUser, array $dbUser): array
+    {
+        $mail = $adUser['mail'] ?? $adUser['userPrincipalName'] ?? '';
+        if (is_array($mail)) {
+            $mail = $mail[0] ?? '';
+        }
+
+        return [
+            'employee_id' => $adUser['samAccountName'] ?? $adUser['samaccountname'] ?? ($dbUser['employee_id'] ?? ''),
+            'name' => $adUser['displayName'] ?? $adUser['displayname'] ?? '',
+            'email' => $mail,
+            'department_id' => $dbUser['department_id'] ?? '',
+            'department_name' => $adUser['department'] ?? '',
+            'position' => $adUser['title'] ?? '',
+        ];
     }
 }

@@ -7,13 +7,17 @@ namespace Adis\Services;
 use Adis\Adapters\LdapAdapterInterface;
 use Adis\Core\Config;
 use Adis\Core\Logger;
+use Adis\Repositories\DepartmentRepository;
+use Adis\Repositories\EmployeeRepository;
 
 final class TmpCleanupService
 {
     public function __construct(
         private LdapAdapterInterface $ldapAdapter,
         private Config $config,
-        private Logger $logger
+        private Logger $logger,
+        private ?DepartmentRepository $departmentRepository = null,
+        private ?EmployeeRepository $employeeRepository = null
     ) {}
 
     /**
@@ -64,7 +68,11 @@ final class TmpCleanupService
 
             foreach ($ous as $ou) {
                 try {
-                    if ($this->shouldDeleteTmpEntry($ou, $retentionDays)) {
+                    if ($this->isTmpContainer($ou['dn'] ?? '', $tmpOuDn)) {
+                        continue;
+                    }
+
+                    if ($this->shouldDeleteTmpEntry($ou, $retentionDays, 'department')) {
                         if ($this->ldapAdapter->deleteEntry($ou['dn'])) {
                             $results['deleted']++;
                             $this->logger->info('Tmp department deleted', ['dn' => $ou['dn']]);
@@ -105,7 +113,11 @@ final class TmpCleanupService
 
             foreach ($users as $user) {
                 try {
-                    if ($this->shouldDeleteTmpEntry($user, $retentionDays)) {
+                    if ($this->isTmpContainer($user['dn'] ?? '', $tmpOuDn)) {
+                        continue;
+                    }
+
+                    if ($this->shouldDeleteTmpEntry($user, $retentionDays, 'user')) {
                         if ($this->ldapAdapter->deleteEntry($user['dn'])) {
                             $results['deleted']++;
                             $this->logger->info('Tmp user deleted', ['dn' => $user['dn']]);
@@ -133,34 +145,66 @@ final class TmpCleanupService
     /**
      * tmp 항목을 삭제할지 여부 결정
      */
-    private function shouldDeleteTmpEntry(array $entry, int $retentionDays): bool
+    private function shouldDeleteTmpEntry(array $entry, int $retentionDays, string $type): bool
     {
-        $whenCreated = $entry['whenCreated'] ?? null;
-
-        if (!$whenCreated) {
-            // 생성일이 없으면 보존 기간이 지났다고 가정하고 삭제
-            return true;
+        $movedAt = $this->resolveTmpMovedAt($entry, $type);
+        if ($movedAt === null) {
+            $this->logger->warning('Skipping tmp cleanup because move time is unknown', [
+                'dn' => $entry['dn'] ?? '',
+                'type' => $type,
+            ]);
+            return false;
         }
 
-        // LDAP 타임스탬프 파싱 (YYYYMMDDHHMMSS.0Z 형식)
-        if (preg_match('/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/', $whenCreated, $matches)) {
-            $createdTime = mktime(
-                (int)$matches[4], // hour
-                (int)$matches[5], // minute
-                (int)$matches[6], // second
-                (int)$matches[2], // month
-                (int)$matches[3], // day
-                (int)$matches[1]  // year
+        $retentionSeconds = $retentionDays * 24 * 60 * 60;
+        return (time() - $movedAt) > $retentionSeconds;
+    }
+
+    private function resolveTmpMovedAt(array $entry, string $type): ?int
+    {
+        $guid = (string)($entry['objectGUID'] ?? '');
+        if ($guid !== '') {
+            $record = $type === 'department'
+                ? $this->departmentRepository?->findByGuid($guid)
+                : $this->employeeRepository?->findByGuid($guid);
+
+            $tmpMovedAt = $record['tmp_moved_at'] ?? null;
+            if (is_string($tmpMovedAt) && $tmpMovedAt !== '') {
+                $timestamp = strtotime($tmpMovedAt);
+                if ($timestamp !== false) {
+                    return $timestamp;
+                }
+            }
+        }
+
+        return $this->parseLdapTimestamp($entry['whenChanged'] ?? null);
+    }
+
+    private function parseLdapTimestamp(mixed $value): ?int
+    {
+        if (!is_string($value) || $value === '') {
+            return null;
+        }
+
+        if (preg_match('/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/', $value, $matches)) {
+            $timestamp = gmmktime(
+                (int)$matches[4],
+                (int)$matches[5],
+                (int)$matches[6],
+                (int)$matches[2],
+                (int)$matches[3],
+                (int)$matches[1]
             );
 
-            $retentionSeconds = $retentionDays * 24 * 60 * 60;
-            $currentTime = time();
-
-            return ($currentTime - $createdTime) > $retentionSeconds;
+            return $timestamp !== false ? $timestamp : null;
         }
 
-        // 타임스탬프 파싱 실패시 삭제
-        return true;
+        return null;
+    }
+
+    private function isTmpContainer(string $dn, string $tmpOuDn): bool
+    {
+        return strcasecmp($dn, $tmpOuDn) === 0;
     }
 
     /**

@@ -32,6 +32,7 @@ Active Directory 인사정보 연동 시스템 (ADIS)은 MariaDB의 부서 및 �
    ```
 
 3. **데이터베이스 스키마 생성**
+   저장소의 `sql/schema.sql`을 사용하거나, 아래 SQL을 실행합니다.
    ```sql
     -- 1. 부서 테이블
     CREATE TABLE departments (
@@ -156,6 +157,22 @@ Active Directory 인사정보 연동 시스템 (ADIS)은 MariaDB의 부서 및 �
         INDEX idx_guid_type (ad_object_guid, target_type),
         INDEX idx_snapshot (snapshot_type, created_at)
       );
+
+      -- 사용자 동기화 이력
+      CREATE TABLE employee_sync_histories (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        sync_date DATE NOT NULL,
+        employee_id INT NULL,
+        employee_no VARCHAR(50) NULL,
+        action VARCHAR(50) NOT NULL,
+        ad_object_guid BINARY(16) NULL,
+        old_dn VARCHAR(512) NULL,
+        new_dn VARCHAR(512) NULL,
+        details JSON NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_employee_id (employee_id),
+        INDEX idx_sync_date (sync_date)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
    ```
 
 ## 사용법
@@ -180,20 +197,31 @@ php cli/sync.php --mock
 php cli/test_sync.php
 ```
 
+### 단위 테스트와 정적 분석
+```bash
+composer test
+composer analyse
+```
+
 ### 웹 대시보드
 웹 서버를 통해 `public/index.php`에 접근하여 동기화 상태를 모니터링하고 수동 실행할 수 있습니다.
+대시보드와 `public/sync.php`는 `WEB_USER` / `WEB_PASSWORD` 로그인, CSRF, POST만 허용합니다.
+웹에서 Mock 동기화를 쓰려면 `WEB_ALLOW_MOCK=true`가 필요합니다.
 
 ## 동기화 모드
 
 ### 기본 모드 (Normal)
 - AD 조회를 최소화하여 성능 최적화
-- 생성 시에만 objectGUID 조회
+- DB에 `ad_object_guid`가 없으면 DN 또는 `sAMAccountName`으로 기존 AD 객체를 찾고 GUID를 기록
+- 사용자 DN은 `CN={사번}`으로 만들고, 이메일이 없으면 `{사번}@{도메인}`을 UPN/mail로 사용
 - DB의 active 데이터만 AD에 반영
 
 ### 정합성 모드 (Consistency)
-- AD와 DB를 모두 조회하여 비교
+- AD와 DB를 모두 조회하여 부서와 사용자를 비교
 - DB 기준으로 업데이트 (기본 모드와 동일)
+- 비교 결과는 `consistency_snapshots`에 기록
 - **AD에만 있는 데이터 보고**: 모니터링 목적으로 AD의 추가 데이터를 표시
+- `ad_data.users`는 AD 전체 사용자 수이고, AD에만 있는 사용자 수는 `ad_data.ad_only_users`로 구분
 - 웹 대시보드에서 차이점 확인 가능
 
 ## 삭제 및 변경 처리 로직
@@ -236,6 +264,7 @@ php cli/test_sync.php
 - **구조화된 로깅**: Monolog 사용
 - **성능 메트릭**: 실행 시간, 메모리 사용량 기록
 - **에러 추적**: 상세한 오류 정보 제공
+- **실패 알림**: 동기화 실패·부분 실패 시 대시보드 경고를 표시하고, `.env`의 `ALERT_WEBHOOK_URL` 또는 `ALERT_MAIL_TO`가 있으면 선택적으로 전송한다. 값이 비어 있으면 로컬 로그만 남긴다.
 
 ## 설정
 
@@ -256,12 +285,24 @@ LDAP_BIND_PASSWORD=password
 # Sync
 SYNC_MODE=normal
 SYNC_CHUNK_SIZE=100
+SYNC_USER_PAGE_SIZE=10000
+SYNC_LDAP_PAGE_SIZE=1000
 SYNC_TMP_RETENTION_DAYS=7
 
+`SYNC_USER_PAGE_SIZE`는 DB 사용자 동기화 페이지 크기이고, `SYNC_LDAP_PAGE_SIZE`는 AD 페이지 검색 크기입니다.
+
 # Password Generation
-PASSWORD_PREFIX=Temp@
-PASSWORD_SUFFIX=2024!
 PASSWORD_LENGTH=12
+
+# Web dashboard
+WEB_USER=admin
+WEB_PASSWORD=change_me
+WEB_ALLOW_MOCK=false
+
+# Optional alerts (empty = local log + dashboard warning only)
+ALERT_WEBHOOK_URL=
+ALERT_MAIL_TO=
+ALERT_MAIL_FROM=adis@localhost
 ```
 
 ## 아키텍처
@@ -346,7 +387,9 @@ adis/
 
 - LDAP 바인딩 정보 암호화 저장
 - 데이터베이스 연결 정보 보호
-- 사용자 패스워드 생성 규칙 준수
+- 초기 비밀번호는 암호학적 난수로 만들고, 로그에 남기지 않으며, 최초 로그인 시 변경을 강제한다 (`pwdLastSet=0`)
+- AD 사용자 생성은 비활성 생성 → TLS 위에서 비밀번호 설정 → 활성화 순서로 진행한다
+- 웹 대시보드와 동기화 API는 로그인, CSRF, POST를 요구한다
 - AD 권한 최소화 (읽기/쓰기 권한만 부여)
 
 ## 문제해결
