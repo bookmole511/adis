@@ -192,10 +192,13 @@ php cli/sync.php --consistency
 php cli/sync.php --mock
 ```
 
+옵션 목록은 `php cli/sync.php --help`로 확인할 수 있습니다. 옵션이 없으면 일반 동기화이고, `--mock` / `--consistency`로 모드를 바꿉니다. `.env`의 `SYNC_MODE`는 대시보드 표시용입니다.
+
 ### 테스트 데이터로 동기화 테스트
 ```bash
 php cli/test_sync.php
 ```
+이 명령은 `departments`, `employees`, `sync_logs`를 비운 뒤 샘플 데이터를 넣고, Mock LDAP 어댑터로 정합성 모드 동기화를 실행합니다.
 
 ### 단위 테스트와 정적 분석
 ```bash
@@ -204,8 +207,9 @@ composer analyse
 ```
 
 ### 웹 대시보드
-웹 서버를 통해 `public/index.php`에 접근하여 동기화 상태를 모니터링하고 수동 실행할 수 있습니다.
-대시보드와 `public/sync.php`는 `WEB_USER` / `WEB_PASSWORD` 로그인, CSRF, POST만 허용합니다.
+웹 서버를 통해 `public/index.php`에 접근하여 동기화 상태를 모니터링하고 수동 실행할 수 있습니다. `public/org.php`에서는 부서와 사용자를 조회합니다.
+대시보드 페이지는 `WEB_USER` / `WEB_PASSWORD` 로그인이 필요하며, `WEB_PASSWORD`가 비어 있으면 접근이 거부됩니다.
+로그인·로그아웃과 `public/sync.php` 동기화 요청은 CSRF 토큰이 필요하며, 동기화 API는 POST만 허용합니다.
 웹에서 Mock 동기화를 쓰려면 `WEB_ALLOW_MOCK=true`가 필요합니다.
 
 ## 동기화 모드
@@ -214,7 +218,8 @@ composer analyse
 - AD 조회를 최소화하여 성능 최적화
 - DB에 `ad_object_guid`가 없으면 DN 또는 `sAMAccountName`으로 기존 AD 객체를 찾고 GUID를 기록
 - 사용자 DN은 `CN={사번}`으로 만들고, 이메일이 없으면 `{사번}@{도메인}`을 UPN/mail로 사용
-- DB의 active 데이터만 AD에 반영
+- DB의 active 데이터는 AD에 생성/갱신하고, `status = 'deleted'`인 데이터는 아래 삭제 규칙을 따름
+- 사용자는 `SYNC_USER_PAGE_SIZE` 단위로 DB에서 읽고, AD 조회는 `SYNC_LDAP_PAGE_SIZE` 단위로 페이지 처리
 
 ### 정합성 모드 (Consistency)
 - AD와 DB를 모두 조회하여 부서와 사용자를 비교
@@ -229,25 +234,25 @@ composer analyse
 시스템은 DB-First 원칙에 따라 DB의 변경사항만 AD에 반영합니다:
 
 ### 부서 삭제 시나리오
-1. **DB에서 부서 삭제** (`status = 'deleted'`): AD에서 해당 OU 삭제 또는 tmp 이동
-2. **하위 부서 유지**: `tmp-departments` OU로 이동 (7일 보관 후 자동 삭제)
-3. **하위 부서 없음**: AD에서 완전 삭제
+1. **DB에서 부서 삭제** (`status = 'deleted'`): 남아 있는 하위 부서는 `tmp-departments`로, 남아 있는 사용자는 `tmp-users`로 옮긴 뒤 해당 OU를 AD에서 삭제
+2. **하위가 없으면**: 해당 OU만 삭제
+3. tmp로 옮긴 항목은 보관 기간이 지난 뒤 동기화 시 정리
 
 ### 사용자 처리
-- **DB-First 원칙**: DB에 없는 사용자는 AD에서 삭제하지 않음
-- **안전성 보장**: 기존 AD 데이터는 보존됨
-- **역방향 동기화 방지**: AD 변경사항이 DB에 영향을 주지 않음
+- DB에서 `status = 'deleted'`인 사용자는, 소속 부서가 아직 active이면 `tmp-users`로 이동하고, 부서도 없으면 AD에서 삭제
+- **DB에 없는 AD 사용자**: AD에서 삭제하지 않고, 정합성 모드에서 모니터링용으로만 보고
+- 동기화는 DB 값을 AD에 반영하고, AD 값을 인사 정보로 가져오지 않음. 동기화 과정에서 `ad_object_guid`와 `ad_dn`은 DB에 기록
 
 ### 부서명 변경
-- OU의 DN이 변경되므로 AD에서 새로 생성하고 기존 항목을 삭제하거나 tmp로 이동
-- 사용자는 새로운 부서 OU로 이동
+- 기존 OU를 LDAP rename으로 이름 변경하고, 하위 부서·사용자의 DB `ad_dn`을 갱신
+- 사용자는 개명된 부서 OU 아래에 그대로 남음
 
 ## tmp 데이터 관리
 
-- `tmp-departments` OU: 삭제된 부서의 하위 구조 보관
-- `tmp-users` OU: 삭제된 사용자의 임시 보관
-- **보관 기간**: 7일 (설정 가능)
-- **자동 정리**: 동기화 시마다 만료된 tmp 데이터 삭제
+- `tmp-departments` OU: 삭제된 부서 아래 남아 있던 하위 부서 보관
+- `tmp-users` OU: 소속 부서가 active인 삭제 사용자, 또는 삭제된 부서에 남아 있던 사용자 임시 보관
+- **보관 기간**: 기본 7일 (`SYNC_TMP_RETENTION_DAYS`로 변경 가능)
+- **자동 정리**: 동기화 시마다 보관 기간이 지난 tmp 데이터 삭제. 이동 시각을 알 수 없으면 삭제하지 않음
 
 ## 최적화 기능
 
@@ -268,7 +273,7 @@ composer analyse
 
 ## 설정
 
-`.env` 파일에서 다음 항목들을 설정할 수 있습니다:
+`.env` 파일에서 다음 항목들을 설정할 수 있습니다. 전체 변수 목록은 `.env.example`을 참고합니다. AD 사용자 비밀번호를 설정하려면 `LDAP_USE_TLS=true` 또는 `LDAP_USE_SSL=true`가 필요합니다.
 
 ```env
 # Database
@@ -289,8 +294,6 @@ SYNC_USER_PAGE_SIZE=10000
 SYNC_LDAP_PAGE_SIZE=1000
 SYNC_TMP_RETENTION_DAYS=7
 
-`SYNC_USER_PAGE_SIZE`는 DB 사용자 동기화 페이지 크기이고, `SYNC_LDAP_PAGE_SIZE`는 AD 페이지 검색 크기입니다.
-
 # Password Generation
 PASSWORD_LENGTH=12
 
@@ -304,6 +307,8 @@ ALERT_WEBHOOK_URL=
 ALERT_MAIL_TO=
 ALERT_MAIL_FROM=adis@localhost
 ```
+
+`SYNC_USER_PAGE_SIZE`는 DB 사용자 동기화 페이지 크기이고, `SYNC_LDAP_PAGE_SIZE`는 AD 페이지 검색 크기입니다.
 
 ## 아키텍처
 
@@ -333,13 +338,17 @@ adis/
   - `Adis\Services\SyncOrchestrator` 실행
   - 결과를 콘솔에 출력
 - `cli/test_sync.php`
-  - 테스트용 데이터를 사용해 동기화 시나리오 실행
-  - `mock` 모드 기반 동작 검증
+  - 기존 부서/사용자/동기화 로그를 지우고 테스트 데이터를 넣음
+  - Mock LDAP 어댑터로 정합성 모드 동기화를 실행
 - `public/index.php`
-  - 웹 대시보드 UI 렌더링
+  - 로그인 후 웹 대시보드 UI 렌더링
   - `public/sync.php`로 AJAX 요청을 보내 동기화 트리거
+- `public/org.php`
+  - 로그인 후 부서 트리와 사용자를 조회
+- `public/web_auth.php`
+  - 웹 로그인, 세션, CSRF 처리
 - `public/sync.php`
-  - 웹에서 호출되는 JSON API 엔드포인트
+  - 로그인, CSRF, POST를 요구하는 JSON API 엔드포인트
   - `SyncOrchestrator`를 생성하고 동기화 실행 결과를 반환
 - `src/Core/Database.php`
   - PDO 기반 MariaDB 연결 관리
@@ -373,6 +382,8 @@ adis/
   - `tmp-departments`, `tmp-users` 보관소 생성 및 만료 데이터 정리
 - `src/Services/DeltaDetector.php`
   - DB와 AD 간 차이점 탐지 (정합성 모드)
+- `src/Services/SyncAlertService.php`
+  - 실패·부분 실패 알림을 기록하고, 설정된 webhook/mail로 전송
 - `src/Services/OuTreeBuilder.php`
   - 부서 트리를 계층 구조로 구성하고 평탄화
 - `src/Utils/BatchProcessor.php`
@@ -382,6 +393,8 @@ adis/
   - 메모리 사용량 추적 및 피크 값 계산
 - `src/Utils/GuidHelper.php`
   - GUID 변환 및 처리 도우미
+- `src/Utils/DnHelper.php`
+  - DN/필터 이스케이프와 도메인 추출
 
 ## 보안 고려사항
 
@@ -389,7 +402,7 @@ adis/
 - 데이터베이스 연결 정보 보호
 - 초기 비밀번호는 암호학적 난수로 만들고, 로그에 남기지 않으며, 최초 로그인 시 변경을 강제한다 (`pwdLastSet=0`)
 - AD 사용자 생성은 비활성 생성 → TLS 위에서 비밀번호 설정 → 활성화 순서로 진행한다
-- 웹 대시보드와 동기화 API는 로그인, CSRF, POST를 요구한다
+- 웹 대시보드 페이지는 로그인을 요구하고, 로그인·로그아웃과 동기화 API는 CSRF를 요구한다. 동기화 API는 POST만 허용한다
 - AD 권한 최소화 (읽기/쓰기 권한만 부여)
 
 ## 문제해결
