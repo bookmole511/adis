@@ -113,6 +113,54 @@ final class EmployeeRepository
         return (bool)$stmt->fetchColumn();
     }
 
+    public function findByEmployeeId(string $employeeId): ?array
+    {
+        $pdo = $this->database->getConnection();
+
+        $stmt = $pdo->prepare("
+            SELECT
+                e.id,
+                e.employee_id,
+                e.name,
+                e.email,
+                e.department_id,
+                e.position,
+                e.ad_dn,
+                e.ad_object_guid,
+                e.status,
+                e.tmp_moved_at,
+                e.created_at,
+                e.updated_at
+            FROM employees e
+            WHERE e.employee_id = ?
+            LIMIT 1
+        ");
+
+        $stmt->execute([$employeeId]);
+        $result = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $result ? $this->hydrateRow($result) : null;
+    }
+
+    public function create(
+        string $employeeId,
+        string $name,
+        ?string $email,
+        ?string $position,
+        int $departmentId
+    ): int {
+        $pdo = $this->database->getConnection();
+
+        $stmt = $pdo->prepare("
+            INSERT INTO employees (
+                employee_id, name, email, position, department_id, is_active, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 1, 'active', NOW(), NOW())
+        ");
+        $stmt->execute([$employeeId, $name, $email, $position, $departmentId]);
+
+        return (int)$pdo->lastInsertId();
+    }
+
     /**
      * 특정 직원 조회
      */

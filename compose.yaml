@@ -1,0 +1,91 @@
+name: adis
+
+services:
+  mariadb:
+    image: mariadb:11.4
+    env_file:
+      - .env.compose
+    environment:
+      MARIADB_DATABASE: ${DB_NAME}
+      MARIADB_USER: ${DB_USER}
+      MARIADB_PASSWORD: ${DB_PASS}
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - mariadb-data:/var/lib/mysql
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./docker/mariadb/02-seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    networks:
+      - adis-net
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    restart: unless-stopped
+
+  samba:
+    build:
+      context: ./docker/samba
+    hostname: dc01
+    privileged: true
+    env_file:
+      - .env.compose
+    environment:
+      SAMBA_REALM: ${SAMBA_REALM}
+      SAMBA_DOMAIN: ${SAMBA_DOMAIN}
+      SAMBA_ADMIN_PASSWORD: ${SAMBA_ADMIN_PASSWORD}
+      LDAP_BIND_PASSWORD: ${LDAP_BIND_PASSWORD}
+      LDAP_BASE_DN: ${LDAP_BASE_DN}
+    volumes:
+      - samba-data:/var/lib/samba
+      - samba-config:/etc/samba
+    networks:
+      - adis-net
+    healthcheck:
+      test: ["CMD-SHELL", "ldapsearch -x -H ldap://127.0.0.1 -b '' -s base >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 180s
+    restart: unless-stopped
+
+  php:
+    build:
+      context: .
+    env_file:
+      - .env.compose
+    environment:
+      LDAPTLS_REQCERT: never
+    volumes:
+      - ./.env.compose:/var/www/adis/.env:ro
+      - adis-logs:/var/www/adis/storage/logs
+    ports:
+      - "127.0.0.1:${ADIS_HTTP_PORT:-8080}:8080"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      samba:
+        condition: service_healthy
+    networks:
+      - adis-net
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8080/index.php') === false ? 1 : 0);"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
+networks:
+  adis-net:
+    name: adis-net
+
+volumes:
+  mariadb-data:
+  samba-data:
+  samba-config:
+  adis-logs:

@@ -125,6 +125,8 @@ try {
             <div class="d-flex align-items-center gap-3">
                 <a class="navbar-text text-white text-decoration-none" href="index.php">대시보드</a>
                 <a class="navbar-text text-white text-decoration-none" href="org.php">부서/사용자</a>
+                <a class="navbar-text text-white text-decoration-none" href="department_add.php">부서 추가</a>
+                <a class="navbar-text text-white text-decoration-none" href="user_add.php">사용자 추가</a>
                 <form method="post" action="index.php" class="mb-0">
                     <input type="hidden" name="action" value="logout">
                     <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrfToken, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>">

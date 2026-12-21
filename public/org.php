@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 $config = require_once __DIR__ . '/../config/config.php';
 require_once __DIR__ . '/web_auth.php';
+require_once __DIR__ . '/web_ui.php';
 adis_require_web_login($config);
 
 function h(mixed $value): string
@@ -74,6 +75,7 @@ $parentName = null;
 $users = [];
 $error = null;
 $missingSelection = false;
+$added = (string)($_GET['added'] ?? '');
 
 try {
     $database = new Adis\Core\Database($config);
@@ -148,22 +150,21 @@ $childCount = $selected !== null ? count($childrenOf[(int)$selected['id']] ?? []
     <link href="assets/bootstrap-icons/bootstrap-icons.css" rel="stylesheet">
 </head>
 <body class="bg-light">
-    <nav class="navbar navbar-dark bg-primary">
-        <div class="container">
-            <a class="navbar-brand mb-0 h1 text-white text-decoration-none" href="index.php">
-                <i class="bi bi-diagram-3"></i> ADIS
-            </a>
-            <div class="d-flex align-items-center gap-3">
-                <a class="navbar-text text-white text-decoration-none" href="index.php">대시보드</a>
-                <a class="navbar-text text-white text-decoration-none fw-semibold" href="org.php">부서/사용자</a>
-                <span class="navbar-text d-none d-md-inline">
-                    Active Directory Information Synchronization System
-                </span>
-            </div>
-        </div>
-    </nav>
+    <?php adis_render_navbar('org'); ?>
 
     <div class="container mt-4 mb-4">
+        <?php if ($added === 'department'): ?>
+            <div class="alert alert-success">
+                <i class="bi bi-check-circle"></i>
+                부서를 추가했습니다.
+            </div>
+        <?php elseif ($added === 'user'): ?>
+            <div class="alert alert-success">
+                <i class="bi bi-check-circle"></i>
+                사용자를 추가했습니다.
+            </div>
+        <?php endif; ?>
+
         <?php if ($error !== null): ?>
             <div class="alert alert-danger">
                 <i class="bi bi-exclamation-triangle"></i>
@@ -181,10 +182,11 @@ $childCount = $selected !== null ? count($childrenOf[(int)$selected['id']] ?? []
         <div class="row">
             <div class="col-md-4">
                 <div class="card">
-                    <div class="card-header">
+                    <div class="card-header d-flex justify-content-between align-items-center">
                         <h5 class="card-title mb-0">
                             <i class="bi bi-building"></i> 부서 트리
                         </h5>
+                        <a class="btn btn-sm btn-outline-primary" href="department_add.php<?php echo $selected !== null ? '?parent=' . (int)$selected['id'] : ''; ?>">부서 추가</a>
                     </div>
                     <div class="card-body">
                         <?php if ($error === null && empty($byId)): ?>
@@ -245,10 +247,11 @@ $childCount = $selected !== null ? count($childrenOf[(int)$selected['id']] ?? []
                 </div>
 
                 <div class="card">
-                    <div class="card-header">
+                    <div class="card-header d-flex justify-content-between align-items-center">
                         <h5 class="card-title mb-0">
                             <i class="bi bi-people"></i> 소속 사용자
                         </h5>
+                        <a class="btn btn-sm btn-outline-primary" href="user_add.php<?php echo $selected !== null ? '?dept=' . (int)$selected['id'] : ''; ?>">사용자 추가</a>
                     </div>
                     <div class="card-body">
                         <?php if ($selected === null): ?>

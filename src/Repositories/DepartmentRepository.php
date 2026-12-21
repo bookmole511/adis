@@ -140,6 +140,36 @@ final class DepartmentRepository
         return $stmt->execute([$id]);
     }
 
+    public function findByName(string $name): ?array
+    {
+        $pdo = $this->database->getConnection();
+
+        $stmt = $pdo->prepare("
+            SELECT id, name, parent_id, ad_dn, ad_object_guid, status, tmp_moved_at, created_at, updated_at
+            FROM departments
+            WHERE name = ?
+            LIMIT 1
+        ");
+
+        $stmt->execute([$name]);
+        $result = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $result ? $this->hydrateRow($result) : null;
+    }
+
+    public function create(string $name, ?int $parentId): int
+    {
+        $pdo = $this->database->getConnection();
+
+        $stmt = $pdo->prepare("
+            INSERT INTO departments (name, parent_id, status, created_at, updated_at)
+            VALUES (?, ?, 'active', NOW(), NOW())
+        ");
+        $stmt->execute([$name, $parentId]);
+
+        return (int)$pdo->lastInsertId();
+    }
+
     /**
      * 모든 부서 조회 (정합성 모드용)
      */

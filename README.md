@@ -207,7 +207,7 @@ composer analyse
 ```
 
 ### 웹 대시보드
-웹 서버를 통해 `public/index.php`에 접근하여 동기화 상태를 모니터링하고 수동 실행할 수 있습니다. `public/org.php`에서는 부서와 사용자를 조회합니다.
+웹 서버를 통해 `public/index.php`에 접근하여 동기화 상태를 모니터링하고 수동 실행할 수 있습니다. `public/org.php`에서는 부서와 사용자를 조회합니다. 로그인한 사용자는 `public/department_add.php`와 `public/user_add.php`에서 부서와 사용자를 추가할 수 있습니다.
 대시보드 페이지는 `WEB_USER` / `WEB_PASSWORD` 로그인이 필요하며, `WEB_PASSWORD`가 비어 있으면 접근이 거부됩니다.
 로그인·로그아웃과 `public/sync.php` 동기화 요청은 CSRF 토큰이 필요하며, 동기화 API는 POST만 허용합니다.
 웹에서 Mock 동기화를 쓰려면 `WEB_ALLOW_MOCK=true`가 필요합니다.
@@ -345,6 +345,10 @@ adis/
   - `public/sync.php`로 AJAX 요청을 보내 동기화 트리거
 - `public/org.php`
   - 로그인 후 부서 트리와 사용자를 조회
+- `public/department_add.php`
+  - 로그인 후 부서를 추가하고, 저장은 POST와 CSRF를 요구
+- `public/user_add.php`
+  - 로그인 후 사용자를 추가하고, 저장은 POST와 CSRF를 요구
 - `public/web_auth.php`
   - 웹 로그인, 세션, CSRF 처리
 - `public/sync.php`
@@ -402,7 +406,7 @@ adis/
 - 데이터베이스 연결 정보 보호
 - 초기 비밀번호는 암호학적 난수로 만들고, 로그에 남기지 않으며, 최초 로그인 시 변경을 강제한다 (`pwdLastSet=0`)
 - AD 사용자 생성은 비활성 생성 → TLS 위에서 비밀번호 설정 → 활성화 순서로 진행한다
-- 웹 대시보드 페이지는 로그인을 요구하고, 로그인·로그아웃과 동기화 API는 CSRF를 요구한다. 동기화 API는 POST만 허용한다
+- 웹 대시보드 페이지는 로그인을 요구하고, 로그인·로그아웃, 부서·사용자 추가, 동기화 API는 CSRF를 요구한다. 부서·사용자 추가와 동기화 API는 POST만 허용한다
 - AD 권한 최소화 (읽기/쓰기 권한만 부여)
 
 ## 문제해결
@@ -428,6 +432,58 @@ tail -f storage/logs/adis.log
 
 ### 디버그 모드
 환경 변수 `LOG_LEVEL=DEBUG`로 상세 로깅 활성화
+
+## Docker Compose
+
+위의 설치·사용법은 호스트 또는 프로젝트 로컬 PHP, MariaDB, Samba로 실행하는 절차입니다. Compose는 그 경로를 바꾸지 않고, PHP 앱·MariaDB·Samba AD를 컨테이너로 올리는 별도 실행 방법입니다.
+
+컨테이너끼리의 접속은 Compose 서비스 이름만 사용합니다. 앱의 `DB_HOST`는 `mariadb`, `LDAP_HOST`는 `samba`입니다. 컨테이너 설정에 `localhost`나 `127.0.0.1`을 넣지 않습니다. 로컬 `.env`를 Compose에 그대로 쓰지 않습니다.
+
+1. Docker Engine과 Compose 플러그인을 준비합니다.
+2. Compose 전용 환경 파일을 만듭니다.
+   ```bash
+   cp .env.compose.example .env.compose
+   ```
+   `.env.compose`의 `change_me` 값을 바꿉니다. Samba 관리자 비밀번호와 SyncUser 비밀번호는 도메인 복잡도(대소문자, 숫자, 기호)를 만족해야 하고, 서로 달라야 합니다. `.env.compose`는 저장소에 넣지 않습니다.
+3. 스택을 빌드하고 시작합니다. 프로젝트 루트의 로컬 `.env`가 Compose 치환에 쓰이지 않도록 `--env-file`을 지정합니다.
+   ```bash
+   docker compose --env-file .env.compose up -d --build
+   ```
+4. 세 서비스가 healthy가 될 때까지 기다립니다. Samba 도메인 프로비저닝은 처음 한 번 수 분이 걸릴 수 있습니다.
+   ```bash
+   docker compose --env-file .env.compose ps
+   ```
+5. 동기화는 PHP 컨테이너에서 실행합니다.
+   ```bash
+   docker compose --env-file .env.compose exec php php cli/sync.php --mock
+   docker compose --env-file .env.compose exec php php cli/sync.php
+   ```
+6. 대시보드는 `.env.compose`의 `ADIS_HTTP_PORT`로 엽니다. 예제 기본값은 `8080`이므로 `http://127.0.0.1:8080/index.php`입니다. 이 머신의 `.env.compose`는 로컬 대시보드가 이미 `8080`을 쓰므로 `ADIS_HTTP_PORT=18080`이고, 주소는 `http://127.0.0.1:18080/index.php`입니다. 호스트 포트가 겹치면 `ADIS_HTTP_PORT`만 바꿉니다.
+
+MariaDB와 Samba 포트는 기본적으로 호스트에 공개하지 않습니다. 스키마와 데모용 부서·직원 시드는 MariaDB 볼륨이 비어 있을 때만 적용됩니다. Samba 컨테이너는 도메인 컨트롤러로 동작하기 위해 `privileged`로 실행됩니다. 데모용 SyncUser는 Domain Admins에 넣습니다.
+
+### 언제 PHP를 다시 빌드하는가
+
+PHP 소스는 이미지에 복사됩니다. `src/`, `public/`, `cli/`, `config/`, `composer.json`, `composer.lock`, `Dockerfile`, `docker/php/`를 바꾼 뒤에는 PHP 이미지를 다시 만들고 `php` 서비스만 다시 올립니다. 스택이 이미 떠 있는 상태에서 프로젝트 루트에서 실행합니다.
+```bash
+./scripts/rebuild-php.sh
+```
+스크립트는 PHP 이미지만 다시 만들고 `php` 컨테이너를 다시 올립니다. MariaDB와 Samba는 그대로 둡니다. 수동으로는 `docker compose --env-file .env.compose up -d --build php`를 씁니다. 스크립트는 컨테이너 상태와 PHP 헬스를 출력합니다. Docker 소켓에 권한이 없으면 `sudo docker`를 사용합니다. 기본 동작은 볼륨을 지우지 않습니다.
+
+`.env.compose`만 바꾼 경우에는 이미지를 다시 만들 필요가 없습니다.
+```bash
+docker compose --env-file .env.compose up -d php
+```
+
+MariaDB 스키마와 시드는 볼륨이 비어 있을 때만 들어갑니다. 이미 데이터가 있는 볼륨에서는 PHP를 다시 빌드해도 스키마·시드가 다시 적용되지 않습니다. `docker compose --env-file .env.compose down -v`는 MariaDB·Samba·로그 볼륨을 지우므로 재빌드 기본값이 아닙니다. 데이터를 비우고 스키마·시드를 다시 넣을 때만 사용합니다.
+
+종료는 볼륨을 남깁니다.
+```bash
+docker compose --env-file .env.compose down
+```
+데이터까지 지울 때만 `down -v`를 사용합니다.
+
+프로젝트 로컬 MariaDB(`127.0.0.1:3306`), 대시보드(`127.0.0.1:8080`), Samba(`127.0.0.1:389`)와 Compose를 같은 호스트 포트로 동시에 열지 않습니다.
 
 ## 라이선스
 
